@@ -181,6 +181,8 @@ class BoxOfficeMojoService:
             progress(8, "Opening Box Office Mojo release schedule changes")
 
         collected: list[dict[str, Any]] = []
+        scanned: list[dict[str, Any]] = []
+        first_page_rows: list[dict[str, Any]] = []
         page_url: str | None = BOX_OFFICE_MOJO_CHANGES_URL
         pages = 0
         carried_posted: date | None = None
@@ -196,6 +198,9 @@ class BoxOfficeMojoService:
                 raise RuntimeError(_describe_unparsed_page(html))
             if page_rows:
                 carried_posted = page_rows[-1]["_posted"]
+            if pages == 0:
+                first_page_rows = [dict(row) for row in page_rows]
+            scanned.extend(page_rows)
             for row in page_rows:
                 if row["_posted"] < scan_floor:
                     continue
@@ -225,6 +230,41 @@ class BoxOfficeMojoService:
             progress(92, "Formatting results")
 
         change_count = len(change_rows)
+        posted_seen = [row["_posted"] for row in scanned]
+        scan_note = (
+            f" Scanned {pages} page{'' if pages == 1 else 's'} ({len(scanned)} changes, posted "
+            f"{min(posted_seen).isoformat()} to {max(posted_seen).isoformat()})."
+            if posted_seen
+            else f" Scanned {pages} page{'' if pages == 1 else 's'} (no changes read)."
+        )
+        sections = [
+            {
+                "key": "release_schedule_changes",
+                "title": "Release Schedule Changes",
+                "columns": BOX_OFFICE_SCHEDULE_CHANGE_COLUMNS[:],
+                "rows": change_rows,
+                "row_count": change_count,
+                "supports_google": True,
+            }
+        ]
+        if change_count == 0 and first_page_rows:
+            # Show what Box Office Mojo actually returned, so an empty result can
+            # be told apart from a scraping problem.
+            reference_rows = []
+            for row in first_page_rows:
+                row = {key: value for key, value in row.items() if key != "_posted"}
+                row["Matched On"] = "Not in range (latest changes, for reference)"
+                reference_rows.append(row)
+            sections.append(
+                {
+                    "key": "release_schedule_changes_reference",
+                    "title": "Latest changes on Box Office Mojo (first page, unfiltered)",
+                    "columns": BOX_OFFICE_SCHEDULE_CHANGE_COLUMNS[:],
+                    "rows": reference_rows,
+                    "row_count": len(reference_rows),
+                    "supports_google": True,
+                }
+            )
         return {
             "tracker_type": "release_schedule_changes",
             "title": "Release Schedule Changes",
@@ -239,18 +279,9 @@ class BoxOfficeMojoService:
                 "Each row is taken directly from Box Office Mojo's Schedule Changes page and shows the "
                 "release, its distributor, scale, the old and new release dates, and the date the change "
                 "was posted. \"New\" in the Old Date column marks a title newly added to the schedule, and "
-                "Matched On says why the row was included."
+                "Matched On says why the row was included." + scan_note
             ),
-            "sections": [
-                {
-                    "key": "release_schedule_changes",
-                    "title": "Release Schedule Changes",
-                    "columns": BOX_OFFICE_SCHEDULE_CHANGE_COLUMNS[:],
-                    "rows": change_rows,
-                    "row_count": change_count,
-                    "supports_google": True,
-                }
-            ],
+            "sections": sections,
         }
 
     def parse_calendar(self, html: str, start_date: date, end_date: date) -> list[dict[str, str]]:
