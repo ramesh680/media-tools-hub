@@ -119,3 +119,15 @@ def test_block_page_raises_instead_of_empty_result():
         BoxOfficeMojoService(Blocked()).fetch_release_schedule_changes(
             today=date(2026, 11, 30), start_date=date(2026, 11, 1), end_date=date(2026, 12, 31)
         )
+
+
+def test_empty_match_shows_reference_rows_and_scan_note():
+    service = BoxOfficeMojoService(FakeHttp())
+    result = service.fetch_release_schedule_changes(
+        today=date(2026, 11, 30), start_date=date(2027, 6, 1), end_date=date(2027, 6, 30)
+    )
+    assert result["sections"][0]["row_count"] == 0
+    reference = result["sections"][1]
+    assert reference["key"] == "release_schedule_changes_reference"
+    assert reference["rows"][0]["Release"] == "Some Recent Film"
+    assert "Scanned" in result["summary"] and "posted 2026-" in result["summary"]
