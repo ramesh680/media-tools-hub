@@ -196,7 +196,7 @@
     <article class="action-card">
       <p class="eyebrow">Box Office</p>
       <h3>Release Schedule Changes</h3>
-      <p>Compares recent Box Office Mojo schedules to surface movies whose release dates have shifted. Pick a custom date range to override the default window (last 7 days through the next 30 days).</p>
+      <p>Reads Box Office Mojo's Schedule Changes page to surface movies whose release dates have shifted. A change is listed when it was posted in the window or its old/new release date falls in the window. Pick a custom date range to override the default (last 7 days through the next 30 days).</p>
       <form class="tracker-form" hx-post="/release-schedule-changes/start" hx-target="#workspace" hx-swap="outerHTML">
         {{ date_range_controls("Date range (optional)", "Leave blank for last 7 days through next 30 days.") }}
         <button class="primary-button" type="submit">Fetch Release Schedule Changes</button>
