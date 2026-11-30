@@ -24,8 +24,13 @@ BOX_OFFICE_MOJO_CALENDAR_URL = "https://www.boxofficemojo.com/calendar/"
 BOX_OFFICE_MOJO_CHANGES_URL = "https://www.boxofficemojo.com/calendar/changes/"
 # Safety cap so a run never walks the entire 10k+ change archive; each page holds
 # ~30 changes and the page is sorted newest-first, so we stop as soon as a page's
-# oldest change predates the requested window.
-BOX_OFFICE_MOJO_CHANGES_MAX_PAGES = 12
+# oldest change predates the scan floor.
+BOX_OFFICE_MOJO_CHANGES_MAX_PAGES = 40
+# A change that moves a release INTO (or out of) the selected window can have been
+# posted well before the window starts (e.g. a December date set in mid-November).
+# We therefore keep reading this many days of posted changes before the window
+# start, so release-date matches are not missed.
+BOX_OFFICE_MOJO_CHANGES_RELEASE_MATCH_LOOKBACK_DAYS = 60
 BOX_OFFICE_MOJO_TITLE_URL = "https://www.boxofficemojo.com/title/"
 BOX_OFFICE_MOJO_RELEASE_URL = "https://www.boxofficemojo.com/release/"
 BOX_OFFICE_MOJO_WEEKEND_BY_DATE_URL = "https://www.boxofficemojo.com/weekend/by-date/"
@@ -140,12 +145,20 @@ class BoxOfficeMojoService:
         history_lookback_days: int | None = None,
     ) -> dict[str, Any]:
         """Read Box Office Mojo's dedicated domestic Release Schedule Changes page
-        and return every change published within the requested window.
+        and return every change relevant to the requested window.
 
         Window resolution:
-          * both start and end given  -> use that exact range (by *published* date)
+          * both start and end given  -> that exact range
           * only a start given        -> start .. today
           * nothing given             -> the last ``lookback_days`` days (default 7)
+
+        A change is included when EITHER
+          * it was posted on Box Office Mojo inside the window, OR
+          * its old or new release date falls inside the window.
+        The second rule matters because the default window ("last 7 days through
+        the next 30 days") and any custom future range describe *release* dates:
+        a film moved from Dec 20 to Dec 4 must show up even when Box Office Mojo
+        logged that move three weeks ago.
         """
         today = today or date.today()
         if start_date and end_date:
@@ -158,28 +171,47 @@ class BoxOfficeMojoService:
         if window_end < window_start:
             raise ValueError("End date must be the same as or later than the start date.")
 
+        # Read back far enough to find older postings that touch release dates
+        # inside the window, never past the archive cap.
+        scan_floor = min(window_start, today) - timedelta(
+            days=BOX_OFFICE_MOJO_CHANGES_RELEASE_MATCH_LOOKBACK_DAYS
+        )
+
         if progress:
             progress(8, "Opening Box Office Mojo release schedule changes")
 
         collected: list[dict[str, Any]] = []
         page_url: str | None = BOX_OFFICE_MOJO_CHANGES_URL
         pages = 0
+        carried_posted: date | None = None
         while page_url and pages < BOX_OFFICE_MOJO_CHANGES_MAX_PAGES:
             html = self.http_client.get_text(page_url)
-            page_rows, oldest_on_page, next_href = _parse_changes_page(html)
+            page_rows, oldest_on_page, next_href = _parse_changes_page(
+                html, initial_posted=carried_posted
+            )
+            if pages == 0 and not page_rows:
+                # The first page always lists ~30 changes; none parsed means a
+                # block page or a layout change, not "no changes". Fail loudly
+                # instead of showing an empty table.
+                raise RuntimeError(_describe_unparsed_page(html))
+            if page_rows:
+                carried_posted = page_rows[-1]["_posted"]
             for row in page_rows:
-                posted = row["_posted"]
-                if window_start <= posted <= window_end:
+                if row["_posted"] < scan_floor:
+                    continue
+                match_reason = _change_match_reason(row, window_start, window_end)
+                if match_reason:
+                    row["Matched On"] = match_reason
                     collected.append(row)
             pages += 1
             if progress:
                 progress(
-                    min(85, 20 + pages * 12),
-                    f"Reading changes (page {pages}, {len(collected)} in window so far)",
+                    min(85, 20 + pages * 3),
+                    f"Reading changes (page {pages}, {len(collected)} matching so far)",
                 )
-            # The page is newest-first: once its oldest change predates the window
-            # start, nothing further back can be in range.
-            if oldest_on_page is not None and oldest_on_page < window_start:
+            # The page is newest-first: once its oldest change predates the scan
+            # floor, nothing further back is worth reading.
+            if oldest_on_page is not None and oldest_on_page < scan_floor:
                 break
             page_url = urljoin(BOX_OFFICE_MOJO_CHANGES_URL, next_href) if next_href else None
 
@@ -199,12 +231,15 @@ class BoxOfficeMojoService:
             "created_at": utc_now_iso(),
             "source_url": BOX_OFFICE_MOJO_CHANGES_URL,
             "summary": (
-                f"Domestic release schedule changes published on Box Office Mojo between "
-                f"{window_start.isoformat()} and {window_end.isoformat()} "
-                f"({change_count} change{'' if change_count == 1 else 's'}). "
+                f"Domestic release schedule changes from Box Office Mojo for "
+                f"{window_start.isoformat()} to {window_end.isoformat()} "
+                f"({change_count} change{'' if change_count == 1 else 's'}): changes posted in that range, "
+                "plus any change whose old or new release date falls in that range (checked against "
+                f"postings from the previous {BOX_OFFICE_MOJO_CHANGES_RELEASE_MATCH_LOOKBACK_DAYS} days). "
                 "Each row is taken directly from Box Office Mojo's Schedule Changes page and shows the "
                 "release, its distributor, scale, the old and new release dates, and the date the change "
-                "was posted. \"New\" in the Old Date column marks a title newly added to the schedule."
+                "was posted. \"New\" in the Old Date column marks a title newly added to the schedule, and "
+                "Matched On says why the row was included."
             ),
             "sections": [
                 {
@@ -844,7 +879,12 @@ def _append_detail(existing: str, addition: str) -> str:
     return "; ".join(part for part in [existing, addition] if part)
 
 
-_CHANGE_DATE_FORMATS = ("%b %d, %Y", "%B %d, %Y")  # "Aug 21, 2026" and "July 14, 2026"
+_CHANGE_DATE_FORMATS = ("%b %d, %Y", "%B %d, %Y", "%Y-%m-%d")  # "Aug 21, 2026", "July 14, 2026"
+_MONTH_DATE_PATTERN = re.compile(
+    r"(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})",
+    re.IGNORECASE,
+)
+_ARROW_TEXTS = {"", "→", "->", "=>", "»", "›", "⟶", "➔"}
 
 
 def _change_cell_text(cell: Any) -> str:
@@ -852,6 +892,8 @@ def _change_cell_text(cell: Any) -> str:
 
 
 def _parse_change_date(text: str) -> date | None:
+    """Parse 'Dec 4, 2026', 'December 4, 2026', 'Friday, December 4, 2026',
+    'Sept 4, 2026' or '2026-12-04'. 'New' / 'Removed' / '' -> None."""
     text = (text or "").strip()
     if not text:
         return None
@@ -860,7 +902,23 @@ def _parse_change_date(text: str) -> date | None:
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
+    match = _MONTH_DATE_PATTERN.search(text)
+    if match:
+        month = match.group(1)[:3].title()
+        try:
+            return datetime.strptime(f"{month} {match.group(2)} {match.group(3)}", "%b %d %Y").date()
+        except ValueError:
+            return None
     return None
+
+
+def _is_date_only(text: str) -> bool:
+    """True when the text is just a date (optionally with a weekday)."""
+    match = _MONTH_DATE_PATTERN.search(text or "")
+    if not match:
+        return False
+    leftover = (text[: match.start()] + text[match.end():]).strip(" ,-")
+    return len(leftover) <= 10  # room for a weekday name, nothing more
 
 
 def _select_changes_table(soup: BeautifulSoup):
@@ -887,75 +945,86 @@ def _find_next_changes_href(soup: BeautifulSoup) -> str | None:
     return None
 
 
-def _parse_changes_page(html: str) -> tuple[list[dict[str, Any]], date | None, str | None]:
+def _change_data_cells(table_row: Any) -> list[Any]:
+    """The row's real columns: decorative arrow/shim cells removed."""
+    cells = []
+    for cell in table_row.find_all(["td", "th"], recursive=False) or table_row.find_all(["td", "th"]):
+        classes = " ".join(cell.get("class") or [])
+        if "shim" in classes:
+            continue
+        if _change_cell_text(cell) in _ARROW_TEXTS and cells and len(cells) >= 4:
+            # the arrow between Old Date and New Date
+            continue
+        cells.append(cell)
+    return cells
+
+
+def _parse_changes_page(
+    html: str,
+    initial_posted: date | None = None,
+) -> tuple[list[dict[str, Any]], date | None, str | None]:
     """Parse one Box Office Mojo Changes page.
 
     Returns (rows, oldest_posted_date_on_page, next_page_href). Each row carries a
-    ``_posted`` ``date`` (the change's published date, taken from the section
-    header it sits under) plus the display columns.
+    ``_posted`` ``date`` (the change's published date, taken from the date header
+    it sits under) plus the display columns.
+
+    The parser walks every table row and heading on the page in document order, so
+    it works whether the posted-date headers are rows inside one table or headings
+    between per-day tables. ``initial_posted`` is the posted date of the last
+    change on the previous page, for a date group split across pages.
     """
     soup = BeautifulSoup(html, "html.parser")
-    table = _select_changes_table(soup)
-    if table is None:
-        return [], None, None
 
     rows: list[dict[str, Any]] = []
     posted_dates: list[date] = []
-    current_posted: date | None = None
+    current_posted: date | None = initial_posted
 
-    for table_row in table.find_all("tr"):
-        cells = table_row.find_all(["td", "th"])
+    for element in soup.find_all(["tr", "h1", "h2", "h3", "h4", "h5", "h6", "caption"]):
+        if element.name != "tr":
+            text = _change_cell_text(element)
+            if _is_date_only(text):
+                current_posted = _parse_change_date(text) or current_posted
+            continue
+
+        cells = element.find_all(["td", "th"])
         if not cells:
             continue
         texts = [_change_cell_text(cell) for cell in cells]
         joined = " ".join(texts).lower()
+        nonempty = [text for text in texts if text and text not in _ARROW_TEXTS]
 
         # Column-header row -> skip.
-        if "old date" in joined and "new date" in joined and "release" in joined:
+        if "old date" in joined and "new date" in joined:
+            continue
+        # Posted-date group header (one date, maybe spread over a colspan cell).
+        if len(nonempty) == 1 and _is_date_only(nonempty[0]):
+            current_posted = _parse_change_date(nonempty[0]) or current_posted
             continue
 
-        nonempty = [text for text in texts if text]
-        has_colspan = any(int(cell.get("colspan", 1) or 1) > 1 for cell in cells)
-        is_group_header = (
-            has_colspan
-            or len(nonempty) == 1
-            or "mojo-annotation-row" in (table_row.get("class") or [])
-        )
-        if is_group_header:
-            parsed = _parse_change_date(nonempty[0]) if nonempty else None
-            if parsed:
-                current_posted = parsed
-            continue
-
-        # Box Office Mojo renders each change as  old-date | arrow | new-date, and
-        # that middle "->" lives in its own decorative cell (class
-        # "mojo-field-type-shim"). Counting it as a real column shifts every field
-        # one to the left, so New Date ends up capturing the arrow. Drop the shim
-        # cell(s) first so the remaining cells line up as
-        # [Release, Distributor, Scale, Old Date, New Date].
-        data_cells = [
-            cell
-            for cell in table_row.find_all("td")
-            if "mojo-field-type-shim" not in (cell.get("class") or [])
-        ]
+        data_cells = _change_data_cells(element)
         if len(data_cells) < 5 or current_posted is None:
             continue
-
-        release = _change_cell_text(data_cells[0])
+        # Columns: Release (may span several cells), Distributor, Scale, Old Date,
+        # New Date -- read from the right so an extra release sub-column is harmless.
+        release = " ".join(t for t in (_change_cell_text(c) for c in data_cells[:-4]) if t)
+        old_date = _change_cell_text(data_cells[-2])  # may literally be "New"
+        new_date = _change_cell_text(data_cells[-1])  # may literally be "Removed"
         if not release:
             continue
-        distributor = _change_cell_text(data_cells[1])
-        scale = _change_cell_text(data_cells[2])
-        old_date = _change_cell_text(data_cells[3])  # may literally be "New"
-        new_date = _change_cell_text(data_cells[4])
+        # sanity check: the date columns must look like dates or New/Removed
+        if not (_parse_change_date(old_date) or old_date.lower() == "new"):
+            continue
+        if not (_parse_change_date(new_date) or new_date.lower() == "removed"):
+            continue
 
         posted_dates.append(current_posted)
         rows.append(
             {
                 "_posted": current_posted,
                 "Release": release,
-                "Distributor": distributor,
-                "Scale": scale,
+                "Distributor": _change_cell_text(data_cells[-4]),
+                "Scale": _change_cell_text(data_cells[-3]),
                 "Old Date": old_date,
                 "New Date": new_date,
                 "Change Posted": current_posted.isoformat(),
@@ -964,6 +1033,39 @@ def _parse_changes_page(html: str) -> tuple[list[dict[str, Any]], date | None, s
 
     oldest = min(posted_dates) if posted_dates else None
     return rows, oldest, _find_next_changes_href(soup)
+
+
+def _describe_unparsed_page(html: str) -> str:
+    """Short diagnostic for a Changes page that yielded no rows."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    title = _change_cell_text(soup.title) if soup.title else "(no title)"
+    lowered = (html or "").lower()
+    blocked = any(marker in lowered for marker in ("captcha", "robot check", "automated access", "not a robot"))
+    hint = (
+        "Box Office Mojo appears to be serving a bot-check page to this server instead of the data."
+        if blocked
+        else "The page layout may have changed."
+    )
+    return (
+        f"Box Office Mojo's Schedule Changes page returned no readable changes "
+        f"(page title: '{title[:80]}', {len(html or '')} bytes, "
+        f"{len(soup.find_all('table'))} tables, {len(soup.find_all('tr'))} rows). {hint}"
+    )
+
+
+def _change_match_reason(row: dict[str, Any], window_start: date, window_end: date) -> str:
+    """Why a change belongs in the window ('' when it doesn't)."""
+    reasons: list[str] = []
+    posted = row.get("_posted")
+    if isinstance(posted, date) and window_start <= posted <= window_end:
+        reasons.append("Posted in range")
+    release_dates = [
+        _parse_change_date(str(row.get("Old Date", "") or "")),
+        _parse_change_date(str(row.get("New Date", "") or "")),
+    ]
+    if any(value and window_start <= value <= window_end for value in release_dates):
+        reasons.append("Release date in range")
+    return " + ".join(reasons)
 
 
 def _release_date_change_rows(
