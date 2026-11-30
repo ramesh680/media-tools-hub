@@ -603,6 +603,15 @@ async def debug_bom_changes() -> Response:
         html = response.text
         soup = BeautifulSoup(html, "html.parser")
         rows, oldest, next_href = _parse_changes_page(html)
+        from app.services.box_office_mojo import _find_prerelease_href
+        change_links = sorted(
+            {
+                f"{a.get_text(' ', strip=True)[:40]} -> {a.get('href')}"
+                for a in soup.find_all("a")
+                if "changes" in (a.get("href") or "").lower()
+                or "release" in a.get_text(" ", strip=True).lower()
+            }
+        )[:40]
         table = None
         for candidate in soup.find_all("table"):
             text = candidate.get_text(" ", strip=True).lower()
@@ -621,6 +630,9 @@ async def debug_bom_changes() -> Response:
                 "posted_newest": max((r["_posted"] for r in rows), default=None),
                 "posted_oldest": oldest,
                 "next_href": next_href,
+                "prerelease_href": _find_prerelease_href(soup),
+                "change_links": change_links,
+                "first_raw_rows": [str(tr)[:1200] for tr in soup.find_all("tr")[:12]],
                 "first_parsed_rows": [
                     {k: v for k, v in r.items() if k != "_posted"} for r in rows[:8]
                 ],
