@@ -589,6 +589,50 @@ async def start_release_schedule_changes(request: Request) -> HTMLResponse:
     return _progress_response(request, job.to_dict())
 
 
+@app.get("/debug/bom-changes")
+async def debug_bom_changes() -> Response:
+    """Diagnostics: what this server receives from Box Office Mojo's Changes page."""
+    from bs4 import BeautifulSoup
+    from app.services.box_office_mojo import BOX_OFFICE_MOJO_CHANGES_URL, _parse_changes_page
+
+    info: dict = {"url": BOX_OFFICE_MOJO_CHANGES_URL, "server_today": date.today().isoformat()}
+    try:
+        response = http_client.session.get(
+            BOX_OFFICE_MOJO_CHANGES_URL, timeout=http_client.timeout_seconds, allow_redirects=True
+        )
+        html = response.text
+        soup = BeautifulSoup(html, "html.parser")
+        rows, oldest, next_href = _parse_changes_page(html)
+        table = None
+        for candidate in soup.find_all("table"):
+            text = candidate.get_text(" ", strip=True).lower()
+            if "old date" in text and "new date" in text:
+                table = candidate
+                break
+        info.update(
+            {
+                "status_code": response.status_code,
+                "final_url": response.url,
+                "bytes": len(html),
+                "title": soup.title.get_text(strip=True) if soup.title else "",
+                "tables": len(soup.find_all("table")),
+                "tr_rows": len(soup.find_all("tr")),
+                "parsed_rows": len(rows),
+                "posted_newest": max((r["_posted"] for r in rows), default=None),
+                "posted_oldest": oldest,
+                "next_href": next_href,
+                "first_parsed_rows": [
+                    {k: v for k, v in r.items() if k != "_posted"} for r in rows[:8]
+                ],
+                "changes_table_html_start": str(table)[:6000] if table is not None else "",
+                "page_html_start": "" if table is not None else html[:4000],
+            }
+        )
+    except Exception as exc:  # pragma: no cover - diagnostics only
+        info["error"] = f"{exc.__class__.__name__}: {exc}"
+    return Response(json.dumps(info, indent=2, default=str), media_type="application/json")
+
+
 @app.post("/billboard-artist-100/start", response_class=HTMLResponse)
 async def start_billboard_artist_100(request: Request) -> HTMLResponse:
     job = job_manager.start(
