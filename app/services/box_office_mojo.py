@@ -183,42 +183,59 @@ class BoxOfficeMojoService:
         collected: list[dict[str, Any]] = []
         scanned: list[dict[str, Any]] = []
         first_page_rows: list[dict[str, Any]] = []
-        page_url: str | None = BOX_OFFICE_MOJO_CHANGES_URL
+        seen_keys: set[tuple[str, str, str, str, str]] = set()
         pages = 0
-        carried_posted: date | None = None
-        while page_url and pages < BOX_OFFICE_MOJO_CHANGES_MAX_PAGES:
-            html = self.http_client.get_text(page_url)
-            page_rows, oldest_on_page, next_href = _parse_changes_page(
-                html, initial_posted=carried_posted
-            )
-            if pages == 0 and not page_rows:
-                # The first page always lists ~30 changes; none parsed means a
-                # block page or a layout change, not "no changes". Fail loudly
-                # instead of showing an empty table.
-                raise RuntimeError(_describe_unparsed_page(html))
-            if page_rows:
-                carried_posted = page_rows[-1]["_posted"]
-            if pages == 0:
-                first_page_rows = [dict(row) for row in page_rows]
-            scanned.extend(page_rows)
-            for row in page_rows:
-                if row["_posted"] < scan_floor:
-                    continue
-                match_reason = _change_match_reason(row, window_start, window_end)
-                if match_reason:
-                    row["Matched On"] = match_reason
-                    collected.append(row)
-            pages += 1
-            if progress:
-                progress(
-                    min(85, 20 + pages * 3),
-                    f"Reading changes (page {pages}, {len(collected)} matching so far)",
+        start_urls: list[str] = [BOX_OFFICE_MOJO_CHANGES_URL]
+        view_index = 0
+        while view_index < len(start_urls) and pages < BOX_OFFICE_MOJO_CHANGES_MAX_PAGES:
+            page_url: str | None = start_urls[view_index]
+            view_pages = 0
+            carried_posted: date | None = None
+            while page_url and pages < BOX_OFFICE_MOJO_CHANGES_MAX_PAGES:
+                html = self.http_client.get_text(page_url)
+                page_rows, oldest_on_page, next_href = _parse_changes_page(
+                    html, initial_posted=carried_posted
                 )
-            # The page is newest-first: once its oldest change predates the scan
-            # floor, nothing further back is worth reading.
-            if oldest_on_page is not None and oldest_on_page < scan_floor:
-                break
-            page_url = urljoin(BOX_OFFICE_MOJO_CHANGES_URL, next_href) if next_href else None
+                if pages == 0:
+                    if not page_rows:
+                        # The first page always lists ~30 changes; none parsed means
+                        # a block page or a layout change, not "no changes".
+                        raise RuntimeError(_describe_unparsed_page(html))
+                    first_page_rows = [dict(row) for row in page_rows]
+                    # Upcoming films can sit in a separate "Pre-release titles"
+                    # view; read it too.
+                    prerelease = _find_prerelease_href(BeautifulSoup(html, "html.parser"))
+                    if prerelease:
+                        prerelease_url = urljoin(BOX_OFFICE_MOJO_CHANGES_URL, prerelease)
+                        if prerelease_url not in start_urls:
+                            start_urls.append(prerelease_url)
+                if page_rows:
+                    carried_posted = page_rows[-1]["_posted"]
+                for row in page_rows:
+                    key = (row["Release"], row["Scale"], row["Old Date"], row["New Date"], row["Change Posted"])
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    scanned.append(row)
+                    if row["_posted"] < scan_floor:
+                        continue
+                    match_reason = _change_match_reason(row, window_start, window_end)
+                    if match_reason:
+                        row["Matched On"] = match_reason
+                        collected.append(row)
+                pages += 1
+                view_pages += 1
+                if progress:
+                    progress(
+                        min(85, 20 + pages * 3),
+                        f"Reading changes (page {pages}, {len(collected)} matching so far)",
+                    )
+                # Newest-first: once a page's oldest change predates the scan
+                # floor, nothing further back in this view is worth reading.
+                if oldest_on_page is not None and oldest_on_page < scan_floor:
+                    break
+                page_url = urljoin(page_url, next_href) if next_href else None
+            view_index += 1
 
         collected.sort(key=lambda item: (item["_posted"], item["Release"].lower()), reverse=True)
         change_rows = [
@@ -922,9 +939,17 @@ def _change_cell_text(cell: Any) -> str:
     return " ".join(cell.get_text(" ", strip=True).split())
 
 
-def _parse_change_date(text: str) -> date | None:
-    """Parse 'Dec 4, 2026', 'December 4, 2026', 'Friday, December 4, 2026',
-    'Sept 4, 2026' or '2026-12-04'. 'New' / 'Removed' / '' -> None."""
+_MONTH_DAY_ONLY_PATTERN = re.compile(
+    r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})\b(?!,?\s*\d{4})",
+    re.IGNORECASE,
+)
+
+
+def _parse_change_date(text: str, reference: date | None = None) -> date | None:
+    """Parse 'Dec 4, 2026', 'Fri Dec 4, 2026', 'Friday, December 4, 2026',
+    'Sept 4, 2026' or '2026-12-04'. With ``reference`` (e.g. the posted date) a
+    year-less 'Fri Dec 4' is also accepted, rolled into the next year when it
+    would otherwise land well before the reference. 'New' / 'Removed' -> None."""
     text = (text or "").strip()
     if not text:
         return None
@@ -940,6 +965,17 @@ def _parse_change_date(text: str) -> date | None:
             return datetime.strptime(f"{month} {match.group(2)} {match.group(3)}", "%b %d %Y").date()
         except ValueError:
             return None
+    if reference is not None:
+        match = _MONTH_DAY_ONLY_PATTERN.search(text)
+        if match:
+            month = match.group(1)[:3].title()
+            try:
+                guess = datetime.strptime(f"{month} {match.group(2)} {reference.year}", "%b %d %Y").date()
+            except ValueError:
+                return None
+            if guess < reference - timedelta(days=180):
+                guess = guess.replace(year=guess.year + 1)
+            return guess
     return None
 
 
@@ -1033,29 +1069,18 @@ def _parse_changes_page(
             current_posted = _parse_change_date(nonempty[0]) or current_posted
             continue
 
-        data_cells = _change_data_cells(element)
-        if len(data_cells) < 5 or current_posted is None:
+        parsed = _parse_change_row(element, current_posted)
+        if parsed is None or current_posted is None:
             continue
-        # Columns: Release (may span several cells), Distributor, Scale, Old Date,
-        # New Date -- read from the right so an extra release sub-column is harmless.
-        release = " ".join(t for t in (_change_cell_text(c) for c in data_cells[:-4]) if t)
-        old_date = _change_cell_text(data_cells[-2])  # may literally be "New"
-        new_date = _change_cell_text(data_cells[-1])  # may literally be "Removed"
-        if not release:
-            continue
-        # sanity check: the date columns must look like dates or New/Removed
-        if not (_parse_change_date(old_date) or old_date.lower() == "new"):
-            continue
-        if not (_parse_change_date(new_date) or new_date.lower() == "removed"):
-            continue
+        release, distributor, scale, old_date, new_date = parsed
 
         posted_dates.append(current_posted)
         rows.append(
             {
                 "_posted": current_posted,
                 "Release": release,
-                "Distributor": _change_cell_text(data_cells[-4]),
-                "Scale": _change_cell_text(data_cells[-3]),
+                "Distributor": distributor,
+                "Scale": scale,
                 "Old Date": old_date,
                 "New Date": new_date,
                 "Change Posted": current_posted.isoformat(),
@@ -1064,6 +1089,71 @@ def _parse_changes_page(
 
     oldest = min(posted_dates) if posted_dates else None
     return rows, oldest, _find_next_changes_href(soup)
+
+
+_SCALE_WORDS = ("wide", "limited", "expands", "imax", "platform", "select")
+
+
+def _date_like(text: str, reference: date | None) -> bool:
+    lowered = (text or "").strip().lower()
+    return lowered in ("new", "removed", "tba", "tbd") or _parse_change_date(text, reference) is not None
+
+
+def _parse_change_row(table_row: Any, posted: date | None) -> tuple[str, str, str, str, str] | None:
+    """Pull (release, distributor, scale, old date, new date) out of one change row.
+
+    Works from the content rather than fixed positions: the old and new dates are
+    the last two date-like cells (a date in any common form, 'New' or
+    'Removed'); the release is the first cell (or the cell holding the title
+    link); distributor and scale are the cells in between.
+    """
+    cells = [
+        cell for cell in _change_data_cells(table_row)
+        if _change_cell_text(cell) not in _ARROW_TEXTS
+    ]
+    if len(cells) < 3:
+        return None
+    texts = [_change_cell_text(cell) for cell in cells]
+    date_indexes = [i for i, text in enumerate(texts) if i > 0 and _date_like(text, posted)]
+    if len(date_indexes) < 2:
+        return None
+    old_index, new_index = date_indexes[-2], date_indexes[-1]
+    old_date, new_date = texts[old_index], texts[new_index]
+    if old_date.lower() == "removed" or new_date.lower() == "new":
+        return None  # not an old -> new pair
+
+    release_index = 0
+    for i, cell in enumerate(cells[:old_index]):
+        if cell.find("a", href=re.compile("/(release|title)/")):
+            release_index = i
+            break
+    middle = [t for t in texts[release_index + 1:old_index] if t]
+    release = texts[release_index]
+    # extra text cells right after the title (e.g. "2026 Re-release") belong to it
+    while len(middle) > 2:
+        release = f"{release} {middle.pop(0)}"
+    distributor, scale = "", ""
+    if len(middle) == 2:
+        distributor, scale = middle
+    elif len(middle) == 1:
+        if any(word in middle[0].lower() for word in _SCALE_WORDS):
+            scale = middle[0]
+        else:
+            distributor = middle[0]
+    if not release:
+        return None
+    return release, distributor, scale, old_date, new_date
+
+
+def _find_prerelease_href(soup: BeautifulSoup) -> str | None:
+    """Link to Box Office Mojo's 'Pre-release titles' view of the Changes page."""
+    for anchor in soup.find_all("a"):
+        label = anchor.get_text(" ", strip=True).lower()
+        href = anchor.get("href") or ""
+        if "pre-release" in label or "prerelease" in label.replace("-", "") or "prerelease" in href.lower():
+            if href and "changes" in href.lower():
+                return href
+    return None
 
 
 def _describe_unparsed_page(html: str) -> str:
@@ -1090,9 +1180,10 @@ def _change_match_reason(row: dict[str, Any], window_start: date, window_end: da
     posted = row.get("_posted")
     if isinstance(posted, date) and window_start <= posted <= window_end:
         reasons.append("Posted in range")
+    reference = posted if isinstance(posted, date) else None
     release_dates = [
-        _parse_change_date(str(row.get("Old Date", "") or "")),
-        _parse_change_date(str(row.get("New Date", "") or "")),
+        _parse_change_date(str(row.get("Old Date", "") or ""), reference),
+        _parse_change_date(str(row.get("New Date", "") or ""), reference),
     ]
     if any(value and window_start <= value <= window_end for value in release_dates):
         reasons.append("Release date in range")
