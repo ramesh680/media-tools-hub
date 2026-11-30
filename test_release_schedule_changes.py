@@ -131,3 +131,42 @@ def test_empty_match_shows_reference_rows_and_scan_note():
     assert reference["key"] == "release_schedule_changes_reference"
     assert reference["rows"][0]["Release"] == "Some Recent Film"
     assert "Scanned" in result["summary"] and "posted 2026-" in result["summary"]
+
+
+# --- weekday dates, year-less dates, Pre-release view --------------------------
+
+def test_weekday_and_yearless_dates_are_parsed():
+    html = _page(
+        _header("Tuesday, November 17, 2026")
+        + _row("Elsinore", "Focus Features", "Wide", "Sun Dec 20, 2026", "Fri Dec 4, 2026")
+        + _row("No Year Film", "Neon", "Limited", "Fri Jan 8", "Fri Feb 5")
+        + _row("Love of Your Life", "Amazon Studios", "Wide", "Wed Oct 14, 2026", "Removed")
+    )
+    rows, _, _ = _parse_changes_page(html)
+    names = [r["Release"] for r in rows]
+    assert names == ["Elsinore", "No Year Film", "Love of Your Life"], names
+    assert rows[0]["New Date"] == "Fri Dec 4, 2026"
+    assert rows[0]["Distributor"] == "Focus Features" and rows[0]["Scale"] == "Wide"
+
+
+def test_prerelease_view_is_also_scanned():
+    default_page = (
+        "<html><body><a href='/calendar/changes/?prerelease=true'>Pre-release titles</a>"
+        + _page(_header("October 13, 2026")
+                + _row("Love of Your Life", "Amazon Studios", "Wide", "Wed Oct 14, 2026", "Removed"))[12:]
+    )
+    prerelease_page = _page(
+        _header("November 17, 2026")
+        + _row("Elsinore", "Focus Features", "Wide", "Sun Dec 20, 2026", "Fri Dec 4, 2026")
+    )
+
+    class Http:
+        def get_text(self, url):
+            return prerelease_page if "prerelease" in url else default_page
+
+    result = BoxOfficeMojoService(Http()).fetch_release_schedule_changes(
+        today=date(2026, 11, 30), start_date=date(2026, 11, 1), end_date=date(2026, 12, 31)
+    )
+    rows = {r["Release"]: r for r in result["sections"][0]["rows"]}
+    assert "Elsinore" in rows
+    assert rows["Elsinore"]["Matched On"] == "Posted in range + Release date in range"
