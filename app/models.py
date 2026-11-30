@@ -89,6 +89,7 @@ BOX_OFFICE_SCHEDULE_CHANGE_COLUMNS = [
     "Old Date",
     "New Date",
     "Change Posted",
+    "Matched On",
 ]
 
 BOX_OFFICE_OPENING_COLUMNS = [
