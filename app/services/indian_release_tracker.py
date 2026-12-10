@@ -33,6 +33,9 @@ Server-side sources (all public, no login):
   * Listing pages (best effort, generic table / "date -> title -> language" card parser): Sacnilk
     upcoming, BoxOfficeIndia24 OTT upcoming, OTTDrop, OTTweek, OTT Movie Releases, Binged, Filmibeat,
     91mobiles, District, What's on Netflix (India 2026), About Amazon India (Prime Video upcoming)
+  * STAGE (stage.in) - dialect OTT (Haryanvi, Rajasthani, Bhojpuri, Gujarati, Marathi, Bengali, Hindi,
+    Punjabi): per-language home / movies / shows / coming-soon pages, read from the server-rendered
+    title links (/en/<language>/<movie|show>/<slug>-<id>), plus each title page for year, runtime, genre
   * YouTube search results page (no key) for the trailer + Top YouTube channels; YouTube Data API v3
     (YOUTUBE_API_KEY or the per-run key) as a fallback when the results page is blocked
   * CBFC official website "Search Film" - best effort, read live on every run (no PDFs)
@@ -123,7 +126,7 @@ STATUSES = ("Released", "Certified (CBFC)", "Confirmed", "Tentative", "Date TBA"
 NETWORK_RE = re.compile(
     r"netflix|amazon|prime video|hotstar|jiocinema|disney|zee5|zee |sonyliv|sony |sun (tv|nxt)|\baha\b|"
     r"hoichoi|etv|star |colors|manorama|chaupal|planet marathi|mx player|apple tv|lionsgate play|"
-    r"discovery|asianet|gemini|surya tv|udaya|waves ott", re.I)
+    r"discovery|asianet|gemini|surya tv|udaya|waves ott|^stage$|stage ott|stage app|stage\.in", re.I)
 MONTHS = {m: i for i, m in enumerate(
     ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
 
@@ -186,6 +189,16 @@ CROSS_CHECK_SITES = [
     "https://www.aboutamazon.in/news/entertainment/new-upcoming-shows-movies-prime-video-india",
 ]
 LISTING_MAX_ROWS = 400
+# STAGE (stage.in): dialect-first OTT. URL language slug -> tracker language.
+STAGE_BASE = "https://www.stage.in"
+STAGE_LANGS = {"haryanvi": "Haryanvi", "rajasthani": "Rajasthani", "bhojpuri": "Bhojpuri", "gujarati": "Gujarati",
+               "marathi": "Marathi", "bengali": "Bengali", "hindi": "Hindi", "punjabi": "Punjabi"}
+STAGE_PAGES = ("", "/movies", "/shows", "/coming-soon")      # appended to /en/<language>
+STAGE_LINK_RX = re.compile(r"/en/([a-z]+)/(movie|show)/([a-z0-9][a-z0-9-]*?)-(\d+)(?=[/?#\"']|$)")
+STAGE_DETAIL_MAX = 250                                       # title pages read per run (year / runtime / genre)
+STAGE_GENRES = ("Action", "Comedy", "Crime", "Drama", "Family", "Horror", "Romance", "Thriller", "Mystery",
+                "Suspense", "Social", "Devotional", "Historical", "Biopic", "Sports", "Musical", "Folk",
+                "Documentary", "Reality", "Fantasy", "Emotional", "Rural", "Political", "Adventure")
 DATE_RX = re.compile(
     r"\b(?:(\d{1,2})(?:st|nd|rd|th)?[ \-/.]+([A-Za-z]{3,9})[ ,\-/.]+(\d{4})|"
     r"([A-Za-z]{3,9})[ .]+(\d{1,2})(?:st|nd|rd|th)?,?[ ]+(\d{4})|(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4}))\b")
@@ -193,7 +206,7 @@ LISTING_STOP = re.compile(r"^(releasing|released|coming soon|upcoming|today|tomo
                           r"book|advertise|login|subscribe|home|menu|search|share|more|news|all |genre|language|"
                           r"release status|ott|box office|follow us|in this video)", re.I)
 PLATFORM_RX = re.compile(r"netflix|prime video|amazon|jiohotstar|hotstar|zee5|sony ?liv|sun ?nxt|\baha\b|hoichoi|"
-                         r"chaupal|planet marathi|manorama ?max|mx player|etv win|lionsgate play|discovery\+", re.I)
+                         r"chaupal|planet marathi|manorama ?max|mx player|etv win|lionsgate play|discovery\+|stage ott|stage app", re.I)
 
 
 def parse_listing_date(text: str) -> date | None:
@@ -272,6 +285,97 @@ def parse_listing_page(html: str, site: str, default_lang: str, default_platform
         plat = PLATFORM_RX.search(tail)
         add(lines[j], d, lang, plat.group(0) if plat else "")
     return list(found.values())
+
+
+def _stage_slug_title(slug: str) -> str:
+    return " ".join(w.upper() if w in {"ii", "iii", "iv"} else "VS" if w == "vs" else w.capitalize()
+                    for w in slug.split("-"))
+
+
+def parse_stage_page(html: str, today: date, page_url: str = "", wanted: set[str] | None = None) -> list[Title]:
+    """STAGE listing page -> one row per title link. Title pages carry the language in the URL, so a title
+    streaming in several dialects (e.g. Khuda Ka Banda in Haryanvi, Rajasthani, Bhojpuri, Hindi) gets one row
+    per language. Links on a /coming-soon page are upcoming (Date TBA); everything else is on the platform."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    upcoming = "/coming-soon" in (page_url or "")
+    found: dict[str, Title] = {}
+
+    def add(href: str, label: str = "") -> None:
+        m = STAGE_LINK_RX.search(href or "")
+        if not m:
+            return
+        lang_slug, kind, slug, sid = m.groups()
+        lang = STAGE_LANGS.get(lang_slug)
+        if not lang or (wanted and lang.lower() not in wanted):
+            return
+        key = f"{lang_slug}/{kind}/{sid}"
+        label = clean(label)
+        if not label or len(label) > 80 or LISTING_STOP.match(label) or re.fullmatch(r"[\d\s.:|•-]+", label):
+            label = _stage_slug_title(slug)
+        if key in found:
+            if found[key].title == _stage_slug_title(slug) and label != found[key].title:
+                found[key].title = label                      # prefer the site's own spelling
+            return
+        tv = kind == "show"
+        t = Title(title=label, category="TV Show" if tv else "Movie", language=lang, network="STAGE",
+                  release_date="Coming soon on STAGE" if upcoming else "On STAGE (date not listed)",
+                  status="Date TBA" if upcoming else "Released",
+                  type_platform=f"{'Web series' if tv else 'Film'} – OTT (STAGE)", source="STAGE (stage.in)")
+        t.credits = {"network": ["STAGE"]}
+        t.add_url(f"{STAGE_BASE}/en/{lang_slug}/{kind}/{slug}-{sid}")
+        found[key] = t
+
+    for a in soup.find_all("a", href=True):
+        img = a.find("img")
+        label = a.get("title") or a.get("aria-label") or a.get_text(" ", strip=True) or (img.get("alt") if img else "")
+        add(a["href"], label)
+    for m in STAGE_LINK_RX.finditer(html or ""):          # links inside embedded JSON / scripts
+        add(m.group(0))
+    return list(found.values())
+
+
+def parse_stage_title_page(html: str, today: date) -> dict[str, str]:
+    """Year, runtime and genre from a STAGE title page (JSON-LD first, then the visible info line)."""
+    out: dict[str, str] = {}
+    soup = BeautifulSoup(html or "", "html.parser")
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(tag.string or "")
+        except (TypeError, ValueError):
+            continue
+        for d in data if isinstance(data, list) else [data]:
+            if not isinstance(d, dict):
+                continue
+            when = d.get("datePublished") or d.get("dateCreated") or d.get("uploadDate") or ""
+            if re.match(r"(19|20)\d\d", str(when)) and "year" not in out:
+                out["date"] = str(when)[:10]
+                out["year"] = str(when)[:4]
+            g = d.get("genre")
+            if g and "genre" not in out:
+                out["genre"] = " / ".join(g) if isinstance(g, list) else str(g)
+            dur = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?.*", str(d.get("duration") or ""))
+            if dur and any(dur.groups()) and "duration" not in out:
+                out["duration"] = f"{int(dur.group(1) or 0) * 60 + int(dur.group(2) or 0)} min"
+    meta = soup.find("meta", attrs={"property": "video:release_date"}) or soup.find("meta", attrs={"name": "release_date"})
+    if meta and re.match(r"(19|20)\d\d", meta.get("content") or "") and "year" not in out:
+        out["date"], out["year"] = meta["content"][:10], meta["content"][:4]
+    for tag in soup(["script", "style", "noscript", "footer", "nav"]):
+        tag.decompose()
+    text = re.sub(r"\s+", " ", soup.get_text(" "))
+    m = re.search(r"\b(\d{1,2})\s*h(?:r|rs)?\s*(\d{1,2})\s*m(?:in)?\b|\b(\d{2,3})\s*min\b", text, re.I)
+    if m:
+        if "duration" not in out:
+            out["duration"] = (f"{int(m.group(1)) * 60 + int(m.group(2))} min" if m.group(1) else f"{m.group(3)} min")
+        near = text[max(0, m.start() - 120): m.end() + 120]
+        y = re.search(r"\b(20[0-3]\d)\b", near)
+        if y and "year" not in out and int(y.group(1)) <= today.year + 1:
+            out["year"] = y.group(1)
+        if "genre" not in out:
+            hits = [(mm.start(), g) for g in STAGE_GENRES for mm in [re.search(rf"\b{g}\b", near)] if mm]
+            gs = [g for _, g in sorted(hits)]
+            if gs:
+                out["genre"] = " / ".join(gs[:3])
+    return out
 
 
 TV_LISTS = [
@@ -492,7 +596,7 @@ MUSIC_LABELS = ["T-Series", "Saregama", "Sony Music", "Zee Music", "Tips", "Adit
 OTT_NETWORKS = ["Netflix India", "Netflix", "Prime Video India", "Prime Video", "Amazon MX Player", "JioHotstar",
                 "Disney+ Hotstar", "ZEE5", "Sony LIV", "SonyLIV", "Sun NXT", "aha", "hoichoi", "KLiKK", "Chaupal",
                 "ManoramaMAX", "Planet Marathi", "ETV Win", "MX Player", "Lionsgate Play", "Discovery+",
-                "ShemarooMe", "Hungama", "EPIC ON", "JioCinema", "Colors TV", "Star Plus", "Sony TV", "Zee TV",
+                "ShemarooMe", "Hungama", "EPIC ON", "STAGE", "JioCinema", "Colors TV", "Star Plus", "Sony TV", "Zee TV",
                 "Sun TV", "Star Maa", "Zee Telugu", "Zee Tamil", "Vijay Television", "Asianet", "Colors Kannada"]
 _STRIP = ("officialchannel", "official", "entertainment", "entertainments", "productions", "production", "pictures",
           "films", "film", "studios", "studio", "media", "music", "musics", "movies", "movie", "creations", "company",
@@ -1025,6 +1129,7 @@ class IndianReleaseTrackerService:
             groups.append(self._imdb_lists(today, progress))
             groups.append(self._justwatch(start, end, today, progress))
             groups.append(self._listing_sites(languages, today, progress))
+            groups.append(self._stage(languages, today, progress))
             if include_tv:
                 groups.append(self._wikipedia_tv(today, progress))
         if listed:
@@ -1199,6 +1304,12 @@ class IndianReleaseTrackerService:
                 return bool(rows), f"{len(rows)} titles parsed, e.g. {', '.join(r.title for r in rows[:3]) or '-'}"
             listing_probes.append((f"Listing page: {name}", site))
 
+        def stage():
+            url = f"{STAGE_BASE}/en/haryanvi/movies"
+            rows = parse_stage_page(self.http.get_text(url), today, url)
+            return bool(rows), f"Haryanvi movies page: {len(rows)} titles, e.g. {', '.join(r.title for r in rows[:3]) or '-'}"
+
+        listing_probes.append(("STAGE (stage.in)", stage))
         checks.append({"source": "Build (git commit live on this server)", "status": "OK", "seconds": "0.0",
                        "detail": BUILD_ID})
         for name, fn in (("IMDb Advanced Search (GraphQL)", imdb), ("IMDb suggestion API (IDs)", imdb_suggest),
@@ -1829,6 +1940,59 @@ class IndianReleaseTrackerService:
             out.extend(rows)
         self.notes.append("Listing pages – " + "; ".join(report) + ".")
         return out
+
+    def _stage(self, languages, today, progress) -> list[Title]:
+        """STAGE catalogue + coming soon, per dialect the run covers; then title pages for year / runtime / genre."""
+        wanted = {l.lower() for l in languages}
+        found: dict[str, Title] = {}
+        pages = ok = 0
+        for slug, lang in STAGE_LANGS.items():
+            if lang.lower() not in wanted:
+                continue
+            for suffix in STAGE_PAGES:
+                url = f"{STAGE_BASE}/en/{slug}{suffix}"
+                progress(46, f"STAGE: {lang}{suffix or ' home'}")
+                pages += 1
+                try:
+                    rows = parse_stage_page(self.http.get_text(url), today, url, wanted)
+                except Exception:
+                    continue
+                ok += 1
+                for r in rows:
+                    key = r.source_urls[0]
+                    if key not in found or (found[key].status == "Released" and r.status == "Date TBA"):
+                        found[key] = r
+        if not pages:
+            return []
+        if not ok:
+            self.notes.append("STAGE (stage.in) not reachable from this server.")
+            return []
+        todo = list(found.values())[:STAGE_DETAIL_MAX]
+
+        def one(t: Title) -> None:
+            try:
+                info = parse_stage_title_page(self.http.get_text(t.source_urls[0]), today)
+            except Exception:
+                return
+            t.genre = t.genre or info.get("genre", "")
+            t.duration = t.duration or info.get("duration", "")
+            if info.get("date") and len(info["date"]) == 10:
+                d = _parse_iso(info["date"])
+                if d:
+                    t.release_date, t.sort_date = d.strftime("%d %b %Y"), d.isoformat()
+                    t.status = status_for(t.sort_date, today, "Confirmed")
+            elif info.get("year"):
+                t.release_date, t.sort_date = info["year"], f"{info['year']}-01-01"
+                if int(info["year"]) < today.year:
+                    t.status = "Released"
+
+        progress(47, f"STAGE: reading {len(todo)} title pages")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(one, todo))
+        rows = list(found.values())
+        self.notes.append(f"STAGE – {len(rows)} titles ({sum(r.status == 'Date TBA' for r in rows)} coming soon) "
+                          f"from {ok}/{pages} pages.")
+        return rows
 
     def _resolve_list(self, listed, today, progress) -> tuple[list[Title], list[dict[str, str]]]:
         progress(45, f"Resolving {len(listed)} listed titles on Wikidata")

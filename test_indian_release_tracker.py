@@ -17,6 +17,7 @@ from app.services.indian_release_tracker import (
     COVERAGE_COLUMNS, TITLE_COLUMNS, IndianReleaseTrackerService, Title, filter_window,
     merge_titles, parse_cbfc_results, parse_film_year_page, parse_tv_list_page,
     parse_youtube_results, pick_top3, read_title_list, resolve_window,
+    parse_stage_page, parse_stage_title_page,
 )
 
 TODAY = date(2026, 10, 29)
@@ -514,7 +515,7 @@ class FestivalPremiereTests(unittest.TestCase):
 class DiagnosticsTests(unittest.TestCase):
     def test_reports_every_source_without_raising(self):
         checks = IndianReleaseTrackerService(FakeHttp()).diagnose()
-        self.assertEqual(len(checks), 14)                                # build + 12 data sources + Sacnilk
+        self.assertEqual(len(checks), 15)                                # build + 12 data sources + Sacnilk + STAGE
         by = {c["source"]: c["status"] for c in checks}
         self.assertEqual(by["TMDB API"], "SKIPPED")                   # no key in tests
         self.assertEqual(by["YouTube results page"], "OK")
@@ -548,6 +549,47 @@ class EndToEndTests(unittest.TestCase):
     def test_mode4_needs_list(self):
         with self.assertRaises(ValueError):
             IndianReleaseTrackerService(FakeHttp()).run(mode="4", today=TODAY)
+
+
+STAGE_HOME = """
+<nav><a href="/en/haryanvi/coming-soon">Coming Soon</a></nav>
+<a href="https://www.stage.in/en/haryanvi/movie/khuda-ka-banda-26413"><img alt="Khuda Ka Banda" src="x.jpg"></a>
+<a href="/en/rajasthani/movie/khuda-ka-banda-26415">Khuda Ka Banda</a>
+<a href="/en/haryanvi/show/bhairavi-16276">Bhairavi</a>
+<a href="/en/haryanvi/show/bhairavi-16276">Watch Now</a>
+<a href="/en/tamil/movie/not-a-stage-lang-1">Ignored</a>
+<script>{"href":"/en/haryanvi/movie/pagdi-the-honour-18211"}</script>
+"""
+
+STAGE_TITLE = """<html><body><h1>Khuda Ka Banda</h1>
+<div>2026 • 1h 7m • Crime, Thriller, Horror</div><p>Available in Haryanvi</p>
+<footer>© 2025 STAGE</footer></body></html>"""
+
+
+class StageTests(unittest.TestCase):
+    def test_listing_rows(self):
+        rows = parse_stage_page(STAGE_HOME, TODAY, "https://www.stage.in/en/haryanvi")
+        by = {(r.title, r.language): r for r in rows}
+        self.assertIn(("Khuda Ka Banda", "Haryanvi"), by)
+        self.assertIn(("Khuda Ka Banda", "Rajasthani"), by)          # one row per dialect
+        self.assertIn(("Pagdi The Honour", "Haryanvi"), by)          # from embedded JSON, title from slug
+        bh = by[("Bhairavi", "Haryanvi")]
+        self.assertEqual((bh.category, bh.network, bh.status), ("TV Show", "STAGE", "Released"))
+        self.assertEqual(bh.source_urls, ["https://www.stage.in/en/haryanvi/show/bhairavi-16276"])
+        self.assertFalse(any(r.language == "Tamil" for r in rows))
+        self.assertEqual(len(rows), 4)
+
+    def test_language_filter_and_coming_soon(self):
+        rows = parse_stage_page(STAGE_HOME, TODAY, "https://www.stage.in/en/haryanvi/coming-soon", {"haryanvi"})
+        self.assertTrue(rows and all(r.language == "Haryanvi" and r.status == "Date TBA" for r in rows))
+
+    def test_title_page(self):
+        info = parse_stage_title_page(STAGE_TITLE, TODAY)
+        self.assertEqual(info["year"], "2026")
+        self.assertEqual(info["duration"], "67 min")
+        self.assertEqual(info["genre"], "Crime / Thriller / Horror")
+        ld = '<script type="application/ld+json">{"@type":"Movie","datePublished":"2025-03-14","genre":["Drama"],"duration":"PT1H45M"}</script>'
+        self.assertEqual(parse_stage_title_page(ld, TODAY), {"date": "2025-03-14", "year": "2025", "genre": "Drama", "duration": "105 min"})
 
 
 if __name__ == "__main__":
