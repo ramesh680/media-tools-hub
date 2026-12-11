@@ -30,7 +30,7 @@ from app.services.movie_trailer_feed import MovieTrailerFeedService
 from app.services.youtube_release_verifier import YouTubeReleaseVerifierService
 from app.services.indian_release_tracker import (
     IMDB_RULE_TITLE_TYPES, IMDB_SEARCH_URL_TEMPLATE, INDIAN_LANGUAGES, LANGUAGE_STATES, MAJOR_LANGUAGES,
-    REGIONAL_LANGUAGES, IndianReleaseTrackerService)
+    REGIONAL_LANGUAGES, IndianReleaseTrackerService, apply_release_type, resolve_window, window_for_year)
 
 
 settings = get_settings()
@@ -162,6 +162,7 @@ def indian_release_tracker(request: Request) -> HTMLResponse:
             "imdb_title_types": IMDB_RULE_TITLE_TYPES,
             "imdb_rule_template": IMDB_SEARCH_URL_TEMPLATE.replace("{TITLE_TYPES}", IMDB_RULE_TITLE_TYPES),
             "today_iso": today.isoformat(),
+            "release_years": list(range(2024, today.year + 3)),
             "next_year_iso": today.replace(year=today.year + 1).isoformat() if not (today.month == 2 and today.day == 29)
             else (today + timedelta(days=365)).isoformat(),
         },
@@ -182,22 +183,38 @@ def indian_release_tracker_diagnostics() -> dict:
 @app.post("/indian-release-tracker/start", response_class=HTMLResponse)
 async def start_indian_release_tracker(request: Request, bulk_file: UploadFile | None = File(None)) -> HTMLResponse:
     form = await request.form()
-    mode = str(form.get("mode") or "2")
-    languages = [str(v) for v in form.getlist("languages")]
+    languages = [str(v) for v in form.getlist("languages") if str(v) != "all"]
     filename = bulk_file.filename if bulk_file and bulk_file.filename else ""
     file_content = await bulk_file.read() if bulk_file and bulk_file.filename else None
     bulk_text = str(form.get("bulk_text") or "")
+    title_name = str(form.get("title_name") or "").strip()
+    release_type = str(form.get("release_type") or "both")
+    custom_start = str(form.get("custom_start") or "")
+    custom_end = str(form.get("custom_end") or "")
+    if "release_year" in form:                 # dropdown form: Release Year drives the window
+        mode, year_start, year_end = window_for_year(str(form.get("release_year") or "all"), date.today())
+        custom_start, custom_end = (year_start, year_end) if year_start else (custom_start, custom_end)
+        if (file_content or bulk_text.strip()) and not title_name:
+            mode = "4"                         # an uploaded / pasted list = only those titles
+    else:                                      # older form: explicit run mode 1-5
+        mode = str(form.get("mode") or "2")
     if mode == "4" and not file_content and not bulk_text.strip():
         return _error_response(request, "Title list needed",
-                               "Option 4 works only on your titles: upload a CSV/Excel list or paste titles, then run again.")
+                               "Upload a CSV/Excel list or paste titles (Advanced options), or type a Title name, then run again.")
+    if mode != "4" and not title_name:
+        s, e, k = resolve_window(mode, date.today(), custom_start, custom_end)
+        if apply_release_type(s, e, k, release_type, date.today())[0] is None:
+            return _error_response(request, "Nothing to search",
+                                   "That release year has no titles of this release type (e.g. pre-release in a past "
+                                   "year). Pick another year or set Release Type to Both.")
     job = job_manager.start(
         "indian_release_tracker",
         lambda progress: IndianReleaseTrackerService(
             http_client, settings.youtube_api_key, settings.tmdb_api_key,
             settings.tmdb_read_access_token, settings.omdb_api_key, imdb_service).run(
             mode=mode,
-            custom_start=str(form.get("custom_start") or ""),
-            custom_end=str(form.get("custom_end") or ""),
+            custom_start=custom_start,
+            custom_end=custom_end,
             languages=languages,
             include_tv=form.get("include_tv") == "on",
             youtube_scope=str(form.get("youtube_scope") or "recent"),
@@ -208,6 +225,9 @@ async def start_indian_release_tracker(request: Request, bulk_file: UploadFile |
             api_key_override=str(form.get("youtube_api_key") or ""),
             notes=str(form.get("notes") or ""),
             progress=progress,
+            release_type=release_type,
+            title_query=title_name,
+            music_scope=str(form.get("music_scope") or "include"),
         ),
     )
     return _progress_response(request, job.to_dict())

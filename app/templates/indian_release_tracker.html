@@ -39,73 +39,123 @@
   .irt .validator-form { gap: 12px; }
   #workspace.workspace-empty h2 { font-size: 1.05rem; }
   #workspace.workspace-empty p { font-size: 0.86rem; font-weight: 500; }
+  /* dropdown filter bar */
+  .irt-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 14px; align-items: start; }
+  .irt-filters .irt-title { grid-column: 1 / -1; }
+  .irt-field { display: grid; gap: 5px; }
+  .irt-field > span { color: var(--muted); font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
+  .irt input[type=text] { font-size: 0.88rem; padding: 7px 10px; }
+  .irt-ms { position: relative; }
+  .irt-ms > summary { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+                      padding: 7px 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel);
+                      color: var(--ink) !important; font-size: 0.88rem !important; font-weight: 500 !important; }
+  .irt-ms > summary::-webkit-details-marker { display: none; }
+  .irt-ms > summary::after { content: "▾"; color: var(--muted); font-size: 0.8rem; }
+  .irt-ms[open] > summary { margin-bottom: 0 !important; border-color: var(--accent); }
+  .irt-ms-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .irt-ms-panel { position: absolute; z-index: 30; left: 0; right: 0; min-width: 260px; margin-top: 4px; padding: 8px;
+                  max-height: 340px; overflow-y: auto; border: 1px solid var(--line-strong); border-radius: 10px;
+                  background: #161a28; box-shadow: 0 16px 40px rgba(0,0,0,0.55); }
+  .irt-ms-panel input[type=search] { width: 100%; box-sizing: border-box; font-size: 0.85rem; padding: 6px 9px; margin-bottom: 6px; }
+  .irt-ms-panel .irt-check { display: flex; align-items: center; padding: 5px 6px; border-radius: 6px; line-height: 1.2; }
+  .irt-ms-panel .irt-check:hover { background: var(--panel-soft); }
+  .irt-ms-all { border-bottom: 1px solid var(--line); margin-bottom: 4px; padding-bottom: 6px !important; font-weight: 700 !important; }
+  .irt-ms-panel .irt-sub { margin: 8px 6px 2px; }
 </style>
 
 <section class="app-panel irt" aria-label="Indian release tracker panel">
   <form class="validator-form" hx-post="/indian-release-tracker/start" hx-target="#workspace" hx-swap="outerHTML" enctype="multipart/form-data">
     <fieldset class="irt-block">
-      <legend>What should this run cover?</legend>
-      <div class="irt-modes" role="radiogroup" aria-label="Run mode">
-        <label class="irt-mode"><input type="radio" name="mode" value="1"> 2024 → one year ahead</label>
-        <label class="irt-mode"><input type="radio" name="mode" value="2" checked> Next 3 months</label>
-        <label class="irt-mode"><input type="radio" name="mode" value="3"> Next 6 months</label>
-        <label class="irt-mode"><input type="radio" name="mode" value="4"> Only my title list</label>
-        <label class="irt-mode"><input type="radio" name="mode" value="5"> Custom</label>
-      </div>
-      <p class="irt-hint" id="irt-mode-hint"></p>
-      <p class="irt-hint" id="irt-rule" data-show-not="4">IMDb rule: <a id="irt-rule-link" href="#" target="_blank" rel="noopener"></a></p>
+      <legend>Search</legend>
+      <div class="irt-filters">
+        <label class="irt-field irt-title"><span>Title name</span>
+          <input type="text" name="title_name" autocomplete="off" placeholder="Optional – e.g. Kantara Chapter 1 (leave blank to list every title)"></label>
 
-      <div class="irt-row" data-show="5" hidden style="margin-top:10px">
+        <label class="irt-field"><span>Release type</span>
+          <select name="release_type">
+            <option value="pre">Pre-Release</option>
+            <option value="post">Post-Release</option>
+            <option value="both" selected>Both</option>
+          </select></label>
+
+        <div class="irt-field"><span>Original language</span>
+          <details class="irt-ms" id="irt-lang">
+            <summary><span class="irt-ms-label">All languages</span></summary>
+            <div class="irt-ms-panel">
+              <input type="search" placeholder="Find a language…" aria-label="Find a language">
+              <label class="irt-check irt-ms-all"><input type="checkbox" name="languages" value="all" checked> All languages</label>
+              <p class="irt-sub">Major languages</p>
+              {% for lang in major_languages %}
+              <label class="irt-check" data-lang="{{ lang|lower }}"><input type="checkbox" name="languages" value="{{ lang }}"> {{ lang }}</label>
+              {% endfor %}
+              <p class="irt-sub">Regional languages &amp; dialects</p>
+              {% for lang in regional_languages %}
+              <label class="irt-check" data-lang="{{ lang|lower }} {{ language_states.get(lang, '')|lower }}" title="{{ language_states.get(lang, '') }}"><input type="checkbox" name="languages" value="{{ lang }}"> {{ lang }}</label>
+              {% endfor %}
+            </div>
+          </details></div>
+
+        <label class="irt-field"><span>Release year</span>
+          <select name="release_year">
+            <option value="all" selected>All years (2024 → {{ next_year_iso[:4] }})</option>
+            {% for y in release_years %}<option value="{{ y }}">{{ y }}</option>{% endfor %}
+            <optgroup label="Other ranges">
+              <option value="next3">Next 3 months</option>
+              <option value="next6">Next 6 months</option>
+              <option value="custom">Custom dates…</option>
+            </optgroup>
+          </select></label>
+
+        <label class="irt-field"><span>Official YouTube channels</span>
+          <select name="youtube_scope">
+            <option value="recent" selected>Trailers – recent &amp; upcoming titles</option>
+            <option value="all">Trailers – every title (slow, max 600)</option>
+            <option value="none">Skip</option>
+          </select></label>
+
+        <label class="irt-field"><span>Official music channels</span>
+          <select name="music_scope">
+            <option value="include" selected>Include (songs &amp; jukebox)</option>
+            <option value="none">Skip</option>
+          </select></label>
+      </div>
+
+      <div class="irt-row" id="irt-custom" hidden style="margin-top:10px">
         <label><span>From</span><input type="date" name="custom_start" value="{{ today_iso }}"></label>
         <label><span>To</span><input type="date" name="custom_end" value="{{ next_year_iso }}"></label>
       </div>
+      <p class="irt-hint" id="irt-window-hint"></p>
+      <p class="irt-hint" id="irt-rule">IMDb rule: <a id="irt-rule-link" href="#" target="_blank" rel="noopener"></a></p>
+    </fieldset>
 
-      <div data-show="4" hidden style="margin-top:10px; display:grid; gap:8px">
-        <label class="irt-field"><span>Title list (.csv / .xlsx)</span>
+    <details>
+      <summary>Advanced options</summary>
+      <div class="irt-row">
+        <label><span>Category</span>
+          <select name="include_tv">
+            <option value="on" selected>Movies + TV shows</option>
+            <option value="off">Movies only</option>
+          </select></label>
+        <label><span>CBFC certificates</span>
+          <select name="check_cbfc">
+            <option value="on" selected>Check</option>
+            <option value="off">Skip</option>
+          </select></label>
+        <label><span>YouTube API key (optional{% if youtube_api_enabled %}; configured key used if blank{% endif %})</span>
+          <input type="password" name="youtube_api_key" autocomplete="off" placeholder="Only used if YouTube blocks the server"></label>
+      </div>
+      <div style="margin-top:10px; display:grid; gap:8px">
+        <label class="irt-field"><span>Many titles? Upload a list (.csv / .xlsx) – only these titles are looked up</span>
           <input type="file" name="bulk_file" accept=".csv,.xlsx,.xlsm"></label>
         <details>
           <summary>Or paste titles instead</summary>
           <textarea name="bulk_text" spellcheck="false" placeholder="Title | Language | Release date or year | IMDb ID&#10;Deep Jele Jai | Bengali | 1959 | tt0321968"></textarea>
         </details>
+        <details>
+          <summary>Comments (added to the run summary)</summary>
+          <textarea name="notes" spellcheck="false" placeholder="e.g. Telugu and Tamil only, Movies only"></textarea>
+        </details>
       </div>
-    </fieldset>
-
-    <fieldset class="irt-block" data-hide="4">
-      <legend>Languages <span class="irt-links"><a data-langs="all">all</a> · <a data-langs="none">none</a></span></legend>
-      <div class="irt-langs">
-        {% for lang in major_languages %}
-        <label class="irt-check"><input type="checkbox" name="languages" value="{{ lang }}" checked> {{ lang }}</label>
-        {% endfor %}
-      </div>
-      <p class="irt-sub">Regional languages &amp; dialects <span>(hover for the state · Uttarakhandi = Garhwali + Kumaoni · Rajasthani incl. Marwari)</span></p>
-      <div class="irt-langs">
-        {% for lang in regional_languages %}
-        <label class="irt-check" title="{{ language_states.get(lang, '') }}"><input type="checkbox" name="languages" value="{{ lang }}" checked> {{ lang }}</label>
-        {% endfor %}
-      </div>
-    </fieldset>
-
-    <div class="irt-modes" style="gap:16px">
-      <label class="irt-check"><input type="checkbox" name="include_tv" checked> Include TV shows</label>
-      <label class="irt-check"><input type="checkbox" name="check_cbfc" checked> Check CBFC certificates</label>
-    </div>
-
-    <details>
-      <summary>Advanced options</summary>
-      <div class="irt-row">
-        <label><span>Top YouTube channels for</span>
-          <select name="youtube_scope">
-            <option value="recent" selected>Listed + last 90 days + upcoming</option>
-            <option value="all">Every title (slow, max 600)</option>
-            <option value="none">Skip YouTube</option>
-          </select></label>
-        <label><span>YouTube API key (optional{% if youtube_api_enabled %}; configured key used if blank{% endif %})</span>
-          <input type="password" name="youtube_api_key" autocomplete="off" placeholder="Only used if YouTube blocks the server"></label>
-      </div>
-      <details data-show="5" hidden style="margin-top:10px">
-        <summary>Comments (added to the run summary)</summary>
-        <textarea name="notes" spellcheck="false" placeholder="e.g. Telugu and Tamil only, Movies only"></textarea>
-      </details>
       <p class="irt-hint">Today: {{ today_iso }} · <a href="/indian-release-tracker/diagnostics" target="_blank" rel="noopener">Source self-test</a></p>
     </details>
 
@@ -116,38 +166,56 @@
 <script>
 (() => {
   const form = document.currentScript.previousElementSibling.querySelector("form");
-  const hints = {
-    "1": "01 Jan 2024 → {{ next_year_iso }}, plus announced titles without a date. Slowest run.",
-    "2": "This month and the next two – whole months (e.g. October → 1 Oct to 31 Dec).",
-    "3": "This month and the next five – whole months (e.g. October → 1 Oct to 31 Mar).",
-    "4": "Only the titles you upload, any year or country, in the same columns.",
-    "5": "Your own date range and languages."
+  const pad = n => String(n).padStart(2, "0"), iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const fmt = d => d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  const today = new Date("{{ today_iso }}T00:00:00");
+
+  // ---- Original language: multi-select dropdown ------------------------------------------
+  const ms = form.querySelector("#irt-lang"), msLabel = ms.querySelector(".irt-ms-label");
+  const allBox = ms.querySelector("input[value=all]");
+  const langBoxes = [...ms.querySelectorAll("input[name=languages]:not([value=all])")];
+  const syncLangs = changed => {
+    if (changed === allBox && allBox.checked) langBoxes.forEach(c => { c.checked = false; });
+    else if (changed && changed !== allBox && changed.checked) allBox.checked = false;
+    const picked = langBoxes.filter(c => c.checked).map(c => c.value);
+    if (!picked.length) allBox.checked = true;
+    msLabel.textContent = allBox.checked ? "All languages"
+      : picked.length <= 3 ? picked.join(", ") : `${picked.slice(0, 2).join(", ")} +${picked.length - 2} more`;
   };
+  ms.addEventListener("change", e => { if (e.target.name === "languages") syncLangs(e.target); });
+  ms.querySelector("input[type=search]").addEventListener("input", e => {
+    const q = e.target.value.trim().toLowerCase();
+    ms.querySelectorAll("[data-lang]").forEach(l => { l.hidden = q && !l.dataset.lang.includes(q); });
+  });
+  document.addEventListener("click", e => { if (ms.open && !ms.contains(e.target)) ms.open = false; });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") ms.open = false; });
+
+  // ---- Release year + type -> window hint and IMDb rule ------------------------------------
   const apply = () => {
-    const mode = (form.querySelector("input[name=mode]:checked") || {}).value || "2";
-    form.querySelectorAll("[data-show]").forEach(el => { el.hidden = el.dataset.show !== mode; });
-    form.querySelectorAll("[data-hide]").forEach(el => { el.hidden = el.dataset.hide === mode; });
-    form.querySelector("#irt-mode-hint").textContent = hints[mode] || "";
-    // the IMDb rule for this window: title_type={{ imdb_title_types }}, release_date=START,END, countries=IN
-    const pad = n => String(n).padStart(2, "0"), iso = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    const today = new Date("{{ today_iso }}T00:00:00"), first = new Date(today.getFullYear(), today.getMonth(), 1);
-    let s, e;
-    if (mode === "1") { s = new Date(2024, 0, 1); e = new Date(today.getFullYear() + 1, today.getMonth(), today.getDate()); }
-    else if (mode === "2") { s = first; e = new Date(first.getFullYear(), first.getMonth() + 3, 0); }
-    else if (mode === "3") { s = first; e = new Date(first.getFullYear(), first.getMonth() + 6, 0); }
-    else if (mode === "5") { s = new Date(form.custom_start.value + "T00:00:00"); e = new Date(form.custom_end.value + "T00:00:00"); }
-    const rule = form.querySelector("#irt-rule"), link = form.querySelector("#irt-rule-link");
-    rule.hidden = !s || isNaN(s) || isNaN(e);
-    if (!rule.hidden) {
-      link.href = link.textContent = {{ imdb_rule_template|tojson }}.replace("{START_DATE}", iso(s)).replace("{END_DATE}", iso(e));
-    }
+    const year = form.release_year.value, type = form.release_type.value, title = form.title_name.value.trim();
+    form.querySelector("#irt-custom").hidden = year !== "custom";
+    const first = new Date(today.getFullYear(), today.getMonth(), 1);
+    let s, e, tba = false;
+    if (year === "all") { s = new Date(2024, 0, 1); e = new Date(today.getFullYear() + 1, today.getMonth(), today.getDate()); tba = true; }
+    else if (year === "next3") { s = first; e = new Date(first.getFullYear(), first.getMonth() + 3, 0); }
+    else if (year === "next6") { s = first; e = new Date(first.getFullYear(), first.getMonth() + 6, 0); }
+    else if (year === "custom") { s = new Date(form.custom_start.value + "T00:00:00"); e = new Date(form.custom_end.value + "T00:00:00"); }
+    else { s = new Date(+year, 0, 1); e = new Date(+year, 11, 31); }
+    if (s > e) [s, e] = [e, s];
+    const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+    if (type === "pre" && s < tomorrow) s = tomorrow;
+    if (type === "post") { if (e > today) e = today; tba = false; }
+    const hint = form.querySelector("#irt-window-hint"), rule = form.querySelector("#irt-rule"), link = form.querySelector("#irt-rule-link");
+    const empty = isNaN(s) || isNaN(e) || s > e;
+    if (title) hint.textContent = `Looks up “${title}” only` + (year.match(/^\d{4}$/) ? ` (released ${year})` : "") + " – release type and year range are not applied.";
+    else if (empty) hint.textContent = "No titles of this release type in that year – pick another year or set Release type to Both.";
+    else hint.textContent = `Window: ${fmt(s)} → ${fmt(e)}` + (tba ? " + announced titles without a date" : "") + ".";
+    rule.hidden = !!title || empty;
+    if (!rule.hidden) link.href = link.textContent = {{ imdb_rule_template|tojson }}.replace("{START_DATE}", iso(s)).replace("{END_DATE}", iso(e));
   };
-  form.querySelectorAll("input[name=mode]").forEach(r => r.addEventListener("change", apply));
-  form.querySelectorAll("input[type=date]").forEach(d => d.addEventListener("change", apply));
-  form.querySelectorAll("[data-langs]").forEach(a => a.addEventListener("click", e => {
-    e.preventDefault();
-    form.querySelectorAll("input[name=languages]").forEach(c => { c.checked = a.dataset.langs === "all"; });
-  }));
+  ["release_year", "release_type", "custom_start", "custom_end"].forEach(n => form[n].addEventListener("change", apply));
+  form.title_name.addEventListener("input", apply);
+  syncLangs(null);
   apply();
 })();
 </script>

@@ -116,7 +116,7 @@ LANGUAGE_STATES = {"Urdu": "J&K, Telangana, UP", "Konkani": "Goa", "Rajasthani":
 TITLE_COLUMNS = [
     "Title Name", "IMDb ID", "Category", "Release Date", "Release Status", "Genre", "Language",
     "Produce by", "Studio", "Network", "Director", "Cast", "Teaser / Trailer on YouTube",
-    "Top YouTube Channels", "YouTube Channel Roles", "Type / Platform", "Certificate Type", "Certificate No.", "Duration",
+    "Top YouTube Channels", "YouTube Channel Roles", "Official Music Channels", "Type / Platform", "Certificate Type", "Certificate No.", "Duration",
     "CBFC Office", "Origin", "OTT Window (Pay 1 / Library)", "Source",
 ]
 COVERAGE_COLUMNS = ["Title", "IMDb ID", "Language", "Year", "Origin", "Window", "Wikidata",
@@ -481,6 +481,38 @@ def resolve_window(mode: str, today: date, custom_start: str = "", custom_end: s
     return start, end, False
 
 
+RELEASE_TYPES = {"both": "Pre- and post-release", "pre": "Pre-release (upcoming)", "post": "Post-release (released)"}
+
+
+def apply_release_type(start: date | None, end: date | None, keep_tba: bool, release_type: str,
+                       today: date) -> tuple[date | None, date | None, bool]:
+    """Clip a window to the release type: pre = from today on (undated/TBA titles count as upcoming),
+    post = up to today (no TBA titles). Returns (None, None, False) when nothing of that type fits."""
+    if release_type not in ("pre", "post") or start is None or end is None:
+        return start, end, keep_tba
+    if release_type == "pre":
+        start = max(start, today + timedelta(days=1))
+    else:
+        end, keep_tba = min(end, today), False
+    if start > end:
+        return None, None, False
+    return start, end, keep_tba
+
+
+def window_for_year(release_year: str, today: date) -> tuple[str, str, str]:
+    """Release Year dropdown -> (mode, custom_start, custom_end) for resolve_window.
+    'all' = 2024 -> one year ahead (+ TBA), 'next3' / 'next6' = whole months, 'custom' = the From/To dates,
+    'YYYY' = that calendar year."""
+    value = (release_year or "all").strip().lower()
+    if value in ("next3", "next6"):
+        return ("2" if value == "next3" else "3"), "", ""
+    if value == "custom":
+        return "5", "", ""
+    if re.fullmatch(r"\d{4}", value):
+        return "5", f"{value}-01-01", f"{value}-12-31"
+    return "1", "", ""
+
+
 def _parse_iso(value: str) -> date | None:
     try:
         return date.fromisoformat((value or "").strip())
@@ -511,6 +543,7 @@ class Title:
     trailer_url: str = ""
     youtube_channels: list[str] = field(default_factory=list)
     youtube_roles: list[str] = field(default_factory=list)
+    music_channels: list[str] = field(default_factory=list)
     type_platform: str = "Film – Theatrical"
     certificate_type: str = ""
     certificate_no: str = ""
@@ -544,6 +577,7 @@ class Title:
             "Studio": self.studio or self.produced_by, "Network": net, "Director": self.director,
             "Cast": self.cast, "Teaser / Trailer on YouTube": trailer, "Top YouTube Channels": chans,
             "YouTube Channel Roles": "\n".join(ROLE_LABELS.get(r, r) for r in self.youtube_roles),
+            "Official Music Channels": "\n".join(f"{c}|{self.title}" for c in self.music_channels),
             "Type / Platform": self.type_platform, "Certificate Type": self.certificate_type,
             "Certificate No.": self.certificate_no, "Duration": self.duration,
             "CBFC Office": self.cbfc_office, "Origin": self.origin,
@@ -683,6 +717,32 @@ def pick_official_channels(t: "Title", results: list[list[dict[str, Any]]], toda
     if ordered:
         trailer = "https://www.youtube.com/watch?v=" + ordered[0][1][2]
     return trailer, [(url, role) for url, (_, role, _) in ordered]
+
+
+MUSIC_VIDEO_RX = re.compile(r"song|lyric|jukebox|audio|full album|video song|bgm|ost|soundtrack|title track|music", re.I)
+
+
+def pick_music_channels(t: "Title", results: list[list[dict[str, Any]]], today: date) -> list[str]:
+    """Official music channels: a video naming the title that is a song / jukebox / lyrical / audio upload,
+    from the title's credited music company or a verified channel of a known Indian music label. Max 3."""
+    base = re.sub(r"\s*\(.*?\)\s*", " ", t.title)
+    base = re.sub(r"\s*[-–]?\s*season\s*\d+.*$", "", base, flags=re.I).strip()
+    key = norm(base)
+    year = int(t.sort_date[:4]) if t.sort_date else None
+    credited = [n for n in t.credits.get("music", []) if n]
+    picked: list[str] = []
+    for videos in results:
+        for v in videos:
+            if not key or key not in norm(v["t"]) or not MUSIC_VIDEO_RX.search(v["t"]) or v["ch"] in picked:
+                continue
+            if year:
+                py = published_year(v.get("pub", ""), today)
+                if py and not (year - 2 <= py <= year + 1) and year >= today.year - 3:
+                    continue
+            if any(channel_matches(v["name"], n) for n in credited) or \
+                    (v.get("ver") and any(channel_matches(v["name"], n) for n in MUSIC_LABELS)):
+                picked.append(v["ch"])
+    return picked[:3]
 
 
 def parse_youtube_channel_results(html: str) -> list[dict[str, Any]] | None:
@@ -1103,13 +1163,26 @@ class IndianReleaseTrackerService:
             include_tv: bool = True, youtube_scope: str = "recent", check_cbfc: bool = True,
             file_content: bytes | None = None, filename: str = "", bulk_text: str = "",
             api_key_override: str = "", notes: str = "", progress: ProgressCallback | None = None,
-            today: date | None = None) -> dict[str, Any]:
+            today: date | None = None, release_type: str = "both", title_query: str = "",
+            music_scope: str = "include") -> dict[str, Any]:
         progress = progress or (lambda p, m: None)
         today = today or date.today()
         self.notes = []
         self.imdb_blocked = False
         languages = [l for l in (languages or INDIAN_LANGUAGES) if l in INDIAN_LANGUAGES] or INDIAN_LANGUAGES
         start, end, keep_tba = resolve_window(mode, today, custom_start, custom_end)
+        title_query = clean(title_query)
+        if title_query:                         # one title: looked up like an uploaded list, window ignored
+            hint_lang = languages[0] if len(languages) == 1 else ""
+            year_hint = str(start.year) if mode == "5" and start and end and start.year == end.year else ""
+            mode = "4"
+            bulk_text = f"{title_query} | {hint_lang} | {year_hint}\n" + (bulk_text or "")
+            start, end, keep_tba = None, None, True
+        elif mode != "4":
+            start, end, keep_tba = apply_release_type(start, end, keep_tba, release_type, today)
+            if start is None:
+                raise ValueError(f"No {RELEASE_TYPES.get(release_type, release_type).lower()} titles fit that "
+                                 "release year – pick another year or release type.")
         only_list = mode == "4"
         listed = read_title_list(file_content, filename, bulk_text)
         if only_list and not listed:
@@ -1150,7 +1223,8 @@ class IndianReleaseTrackerService:
         titles = filter_window(merged, start, end, keep_tba, only_list)
         titles.sort(key=lambda t: (t.sort_date or "9999-12-31", t.title.lower()))
 
-        self._youtube(titles, youtube_scope, today, api_key_override or self.youtube_api_key, progress)
+        self._youtube(titles, youtube_scope, today, api_key_override or self.youtube_api_key, progress,
+                      music=music_scope != "none")
         if check_cbfc:
             self._cbfc(titles, today, progress)
 
@@ -1158,8 +1232,9 @@ class IndianReleaseTrackerService:
         rows = [t.row() for t in titles]
         movie_rows = [r for r in rows if r["Category"] == "Movie"]
         tv_rows = [r for r in rows if r["Category"] != "Movie"]
-        window_text = ("your title list only" if only_list else
-                       f"{start:%d %b %Y} → {end:%d %b %Y}" + (" + Date TBA titles" if keep_tba else ""))
+        window_text = (f"title search “{title_query}”" if title_query else "your title list only" if only_list else
+                       f"{start:%d %b %Y} → {end:%d %b %Y}" + (" + Date TBA titles" if keep_tba else "")
+                       + (f", {RELEASE_TYPES[release_type].lower()}" if release_type in ("pre", "post") else ""))
         movies = sum(t.category == "Movie" for t in titles)
         with_yt = sum(bool(t.youtube_channels) for t in titles)
         with_net = sum(bool(r["Network"] != "—") for r in rows)
@@ -1167,6 +1242,7 @@ class IndianReleaseTrackerService:
         summary = (f"Mode {mode} – {window_text}. {len(titles)} titles ({movies} movies, {len(titles) - movies} TV shows); "
                    f"{sum(t.validated == 'IMDb' for t in titles)} validated on IMDb, {sum(t.validated == 'TMDB' for t in titles)} on TMDB; "
                    f"{sum(bool(t.imdb_id) for t in titles)} with an IMDb ID, {with_yt} with Top YouTube channels, "
+                   f"{sum(bool(t.music_channels) for t in titles)} with official music channels, "
                    f"{with_net} with a Network. {by_status}.")
         tv_sources: dict[str, int] = {}
         for t in titles:
@@ -2053,10 +2129,11 @@ class IndianReleaseTrackerService:
                              "Sources found": "; ".join(srcs), "Notes": "; ".join(note)})
         return titles, coverage
 
-    def _youtube(self, titles, scope, today, api_key, progress) -> None:
-        if scope == "none":
+    def _youtube(self, titles, scope, today, api_key, progress, music: bool = False) -> None:
+        trailers = scope != "none"
+        if not trailers and not music:
             return
-        if scope == "recent":
+        if scope in ("recent", "none"):
             cutoff = (today - timedelta(days=90)).isoformat()
             targets = [t for t in titles if t.from_list or not t.sort_date or t.sort_date >= cutoff]
         else:
@@ -2066,7 +2143,7 @@ class IndianReleaseTrackerService:
             targets = sorted(targets, key=lambda t: (not t.from_list, -(int(t.sort_date.replace('-', '')) if t.sort_date else 99999999)))[:YOUTUBE_MAX_TITLES]
         if not targets:
             return
-        state = {"done": 0, "blocked": False, "api_used": 0, "found": 0}
+        state = {"done": 0, "blocked": False, "api_used": 0, "found": 0, "music": 0}
 
         def search_page(q: str) -> list[dict[str, Any]] | None:
             try:
@@ -2096,18 +2173,29 @@ class IndianReleaseTrackerService:
             base = re.sub(r"\s*\(.*?\)\s*", " ", t.title).strip()
             year = t.sort_date[:4] if t.sort_date else ""
             net = (t.network or "").split(",")[0].strip()
-            queries = [f"{base} {year} official trailer", f"{base} {lang} trailer {year}",
-                       f"{base} {net if t.category == 'TV Show' and net else 'teaser'} {year}"]
-            queries = [re.sub(r"\s+", " ", q).strip() for q in queries]
+            queries = ([f"{base} {year} official trailer", f"{base} {lang} trailer {year}",
+                        f"{base} {net if t.category == 'TV Show' and net else 'teaser'} {year}"] if trailers else [])
+            music_queries = [f"{base} {year} songs", f"{base} {lang} jukebox"] if music else []
+            queries = [re.sub(r"\s+", " ", q).strip() for q in queries + music_queries]
             results = [None if state["blocked"] else search_page(q) for q in queries]
             if any(r is None for r in results):
                 state["blocked"] = True
                 if api_key and state["api_used"] < YOUTUBE_API_MAX_TITLES:
                     state["api_used"] += 1
-                    results = [self._youtube_api_search(q, api_key) for q in queries]
+                    results = [r if r is not None else self._youtube_api_search(q, api_key)
+                               for q, r in zip(queries, results)]
                 else:
                     return
-            trailer, chans = pick_official_channels(t, [r or [] for r in results], today)
+            results = [r or [] for r in results]
+            n_trailer = len(queries) - len(music_queries)
+            if music:
+                t.music_channels = pick_music_channels(t, results, today)
+                if t.music_channels:
+                    state["music"] += 1
+            if not trailers:
+                state["done"] += 1
+                return
+            trailer, chans = pick_official_channels(t, results[:n_trailer], today)
             studios = list(dict.fromkeys([n.strip() for n in re.split(r",\s*", t.studio or "") if n.strip()]
                                          + t.credits.get("studio", [])))[:4]
             for studio in studios:
@@ -2124,12 +2212,17 @@ class IndianReleaseTrackerService:
             if state["done"] % 10 == 0:
                 progress(70 + int(18 * state["done"] / len(targets)), f"YouTube: {state['done']}/{len(targets)} titles")
 
-        progress(70, f"YouTube: official channels for {len(targets)} titles")
+        progress(70, f"YouTube: official {'trailer' if trailers else ''}{' and ' if trailers and music else ''}"
+                     f"{'music' if music else ''} channels for {len(targets)} titles")
         with ThreadPoolExecutor(max_workers=YOUTUBE_WORKERS) as pool:
             list(pool.map(one, targets))
-        self.notes.append(f"YouTube: official channels found for {state['found']} of {len(targets)} titles "
-                          f"(credited trailer channels + {sum(1 for v in studio_cache.values() if v)} studio channels); "
-                          "titles without a credited channel are left blank rather than guessed.")
+        if trailers:
+            self.notes.append(f"YouTube: official channels found for {state['found']} of {len(targets)} titles "
+                              f"(credited trailer channels + {sum(1 for v in studio_cache.values() if v)} studio channels); "
+                              "titles without a credited channel are left blank rather than guessed.")
+        if music:
+            self.notes.append(f"YouTube: official music channels found for {state['music']} of {len(targets)} titles "
+                              "(credited music company or a verified Indian music label's channel only).")
         if state["blocked"]:
             self.notes.append("YouTube's results page was blocked for the server"
                               + (f"; used the YouTube Data API for {state['api_used']} titles (quota-limited)." if state["api_used"]

@@ -594,3 +594,51 @@ class StageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DropdownFormTests(unittest.TestCase):
+    """Release Type / Release Year dropdowns, Title name search and official music channels."""
+
+    def test_window_for_year(self):
+        from app.services.indian_release_tracker import window_for_year
+        self.assertEqual(window_for_year("all", TODAY), ("1", "", ""))
+        self.assertEqual(window_for_year("2025", TODAY), ("5", "2025-01-01", "2025-12-31"))
+        self.assertEqual(window_for_year("next3", TODAY)[0], "2")
+        self.assertEqual(window_for_year("next6", TODAY)[0], "3")
+        self.assertEqual(window_for_year("custom", TODAY)[0], "5")
+
+    def test_release_type_clips_window(self):
+        from app.services.indian_release_tracker import apply_release_type
+        s, e, k = resolve_window("1", TODAY)
+        self.assertEqual(apply_release_type(s, e, k, "pre", TODAY), (date(2026, 10, 30), e, True))
+        self.assertEqual(apply_release_type(s, e, k, "post", TODAY), (date(2024, 1, 1), TODAY, False))
+        self.assertEqual(apply_release_type(s, e, k, "both", TODAY), (s, e, k))
+        s, e, k = resolve_window("5", TODAY, "2025-01-01", "2025-12-31")
+        self.assertEqual(apply_release_type(s, e, k, "pre", TODAY), (None, None, False))   # nothing upcoming in 2025
+
+    def test_music_channels(self):
+        from app.services.indian_release_tracker import pick_music_channels
+        t = Title("Mysaa", sort_date="2026-11-27")
+        vids = yt([("a", "Mysaa - Full Songs Jukebox", "T-Series Telugu", "/@TseriesTelugu", "2 weeks ago", True),
+                   ("b", "Mysaa Lyrical Song", "Mysaa Fan Edits", "/@fanedits", "1 week ago", False),
+                   ("c", "Mysaa Official Trailer", "T-Series", "/@tseries", "1 month ago", True),
+                   ("d", "Mysaa Title Track", "Aditya Music", "/@adityamusic", "3 days ago", True)])
+        self.assertEqual(pick_music_channels(t, [vids], TODAY),
+                         ["https://www.youtube.com/@TseriesTelugu", "https://www.youtube.com/@adityamusic"])
+        t.music_channels = ["https://www.youtube.com/@adityamusic"]
+        self.assertEqual(t.row()["Official Music Channels"], "https://www.youtube.com/@adityamusic|Mysaa")
+        self.assertIn("Official Music Channels", TITLE_COLUMNS)
+
+    def test_title_search_looks_up_only_that_title(self):
+        svc = IndianReleaseTrackerService(FakeHttp())
+        snap = svc.run(mode="5", custom_start="2026-01-01", custom_end="2026-12-31", languages=["Telugu"],
+                       title_query="Mysaa", youtube_scope="none", music_scope="none", check_cbfc=False, today=TODAY)
+        titles = [r["Title Name"] for r in snap["sections"][0]["rows"]]
+        self.assertEqual(titles, ["Mysaa"])
+        self.assertIn("title search", snap["summary"])
+
+    def test_pre_release_run_has_no_released_titles(self):
+        snap = IndianReleaseTrackerService(FakeHttp()).run(mode="2", languages=["Hindi", "Telugu"], release_type="pre",
+                                                           youtube_scope="none", check_cbfc=False, today=TODAY)
+        self.assertTrue(snap["sections"][0]["rows"])
+        self.assertNotIn("Released", {r["Release Status"] for r in snap["sections"][0]["rows"]})
