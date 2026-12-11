@@ -1053,6 +1053,73 @@ def pick_top3(title: str, role_results: list[list[dict[str, Any]]]) -> tuple[str
 
 
 # --------------------------------------------------------------------------------------------
+# Title-list validation (upload an Excel of titles -> credits + official YouTube channels + channel stats)
+# --------------------------------------------------------------------------------------------
+VALIDATION_TRACKER_TYPE = "indian_release_validation"
+VALIDATION_WINDOW_DAYS = 30
+VALIDATION_EXPIRED_MESSAGE = "This title was released more than 30 days ago and is no longer eligible for validation."
+VALIDATION_COLUMNS = [
+    "Title Name", "IMDb TT Code", "Category", "Release Date", "Release Year", "Distributor", "Cast", "Producer",
+    "Official Trailer", "YouTube Channel Details", "Channel Subscribers", "Channel Total Views", "Validation Status",
+]
+VALIDATION_MAX_TITLES = 500
+CHANNEL_STATS_MAX = 600
+CHANNEL_KIND_LABELS = {"music": "Official music channel", "trailer": "Official trailer channel"}
+
+
+def validation_expired(sort_date: str | None, today: date) -> bool:
+    """Released, and more than 30 days ago (movies and TV shows alike). Undated titles stay eligible."""
+    d = _parse_iso(sort_date or "")
+    return bool(d and d <= today and (today - d).days > VALIDATION_WINDOW_DAYS)
+
+
+def short_count(n: int | None) -> str:
+    if n is None:
+        return ""
+    for div, suf in ((1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f}".rstrip("0").rstrip(".") + suf
+    return str(n)
+
+
+def parse_count(text: str) -> int | None:
+    """'301M subscribers' / '1.2K' / '312,345,678 views' -> int."""
+    m = re.search(r"([\d][\d,.]*)\s*([KMB]|lakh|crore)?", text or "", re.I)
+    if not m:
+        return None
+    num = float(m.group(1).replace(",", "")) if m.group(2) else None
+    if num is None:
+        return int(re.sub(r"[^\d]", "", m.group(1)) or 0)
+    mult = {"k": 1e3, "m": 1e6, "b": 1e9, "lakh": 1e5, "crore": 1e7}[m.group(2).lower()]
+    return int(num * mult)
+
+
+def parse_channel_about(html: str) -> dict[str, Any] | None:
+    """Channel name, subscribers and total views from a channel's /about page (ytInitialData);
+    None when YouTube served no channel data (blocked / consent page)."""
+    if "ytInitialData" not in (html or ""):
+        return None
+    name = ""
+    m = re.search(r'"channelMetadataRenderer":\{"title":"((?:[^"\\]|\\.)*)"', html)
+    if m:
+        name = json.loads(f'"{m.group(1)}"')
+    subs_txt = ""
+    for rx in (r'"subscriberCountText":"([^"]+)"', r'"subscriberCountText":\{[^{}]*?"simpleText":"([^"]+)"',
+               r'"content":"([\d.,]+\s*[KMB]?\s+subscribers?)"'):
+        m = re.search(rx, html)
+        if m:
+            subs_txt = m.group(1)
+            break
+    m = re.search(r'"viewCountText":"([^"]+)"', html) or \
+        re.search(r'"viewCountText":\{[^{}]*?"simpleText":"([\d,]+ views)"', html)
+    views_txt = m.group(1) if m else ""
+    return {"name": name, "subscribers": parse_count(subs_txt) if subs_txt else None,
+            "subscribers_text": subs_txt.replace(" subscribers", "").replace(" subscriber", ""),
+            "views": parse_count(views_txt) if views_txt else None}
+
+
+# --------------------------------------------------------------------------------------------
 # CBFC website
 # --------------------------------------------------------------------------------------------
 CBFC_LABELS = {"film name": "film", "movie language": "language", "movie category": "category",
@@ -2251,6 +2318,148 @@ class IndianReleaseTrackerService:
                         "ch": f"https://www.youtube.com/{h}" if h.startswith("@") else f"https://www.youtube.com/channel/{cid}",
                         "ver": False, "name": i["snippet"].get("channelTitle", ""),
                         "pub": f"{date.today().year - int(pub)} years ago" if pub.isdigit() else ""})
+        return out
+
+    # -- title-list validation (POST /indian-release-tracker/validate) -------------------------
+    def validate_titles(self, *, file_content: bytes | None = None, filename: str = "", bulk_text: str = "",
+                        api_key_override: str = "", progress: ProgressCallback | None = None,
+                        today: date | None = None) -> dict[str, Any]:
+        """Validate an uploaded title list: IMDb TT code, distributor, cast, producer, release year and the
+        official trailer + music YouTube channels with their subscribers and total views. Titles released more
+        than 30 days ago are not validated (VALIDATION_EXPIRED_MESSAGE)."""
+        progress = progress or (lambda p, m: None)
+        today = today or date.today()
+        self.notes = []
+        self.imdb_blocked = False
+        listed = read_title_list(file_content, filename, bulk_text)
+        if not listed:
+            raise ValueError("No titles found – upload an Excel/CSV file with a Title column (or paste titles).")
+        if len(listed) > VALIDATION_MAX_TITLES:
+            self.notes.append(f"Only the first {VALIDATION_MAX_TITLES} of {len(listed)} titles were validated.")
+            listed = listed[:VALIDATION_MAX_TITLES]
+        titles, _ = self._resolve_list(listed, today, progress)
+        for t in titles:                    # "… Season 3" keeps the file's date (the season's, not the series')
+            if re.search(r"\bseason\s*\d+", t.title, re.I) and t.sort_date:
+                t.season_row, t.category = True, "TV Show"
+        self._resolve_imdb_ids(titles, progress)
+        self._imdb_validate(titles, today, progress)
+        self._tmdb_enrich(titles, today, progress)
+        self._omdb_enrich(titles, progress)
+
+        eligible = [t for t in titles if not validation_expired(t.sort_date, today)]
+        api_key = api_key_override or self.youtube_api_key
+        self._youtube(eligible, "all", today, api_key, progress, music=True)
+        urls = list(dict.fromkeys(u for t in eligible for u in t.youtube_channels + t.music_channels))
+        stats = self._channel_stats(urls, api_key, progress)
+
+        progress(97, "Building the validation table")
+        rows = [self._validation_row(t, stats, today) for t in titles]
+        expired = sum(r["Validation Status"] == VALIDATION_EXPIRED_MESSAGE for r in rows)
+        validated = len(rows) - expired
+        with_yt = sum(r["YouTube Channel Details"] != "—" for r in rows)
+        summary = (f"{len(rows)} uploaded titles: {validated} validated, {expired} not validated (released more than "
+                   f"{VALIDATION_WINDOW_DAYS} days before {today:%d %b %Y}). {sum(bool(t.imdb_id) for t in titles)} with an "
+                   f"IMDb TT code; {with_yt} with official YouTube channels; stats for "
+                   f"{sum(1 for u in urls if stats.get(u))} of {len(urls)} channels. Build {BUILD_ID}.")
+        if self.notes:
+            summary += " Notes: " + " ".join(self.notes)
+        return {"tracker_type": VALIDATION_TRACKER_TYPE, "title": "Indian Release Tracker – Title Validation",
+                "created_at": utc_now_iso(), "source_url": "https://www.imdb.com/",
+                "summary": summary,
+                "sections": [{"key": "title_validation", "title": f"Title validation – {len(rows)} titles",
+                              "columns": VALIDATION_COLUMNS, "rows": rows, "row_count": len(rows),
+                              "supports_google": True}]}
+
+    @staticmethod
+    def _validation_row(t: Title, stats: dict[str, dict], today: date) -> dict[str, str]:
+        year = t.sort_date[:4] if t.sort_date else ""
+        base = {"Title Name": t.title, "IMDb TT Code": t.imdb_id, "Category": t.category,
+                "Release Date": t.release_date if t.sort_date else "TBA", "Release Year": year}
+        if validation_expired(t.sort_date, today):
+            row = {**base, "Validation Status": VALIDATION_EXPIRED_MESSAGE}
+            return {c: row.get(c) or "—" for c in VALIDATION_COLUMNS}
+        dist = list(dict.fromkeys(n for n in t.credits.get("distributor", []) if n))[:4]
+        channels = [(u, "trailer") for u in t.youtube_channels] + \
+                   [(u, "music") for u in t.music_channels if u not in t.youtube_channels]
+        details, subs, views = [], [], []
+        for (url, kind), role in zip(channels, t.youtube_roles + ["music"] * len(channels)):
+            st = stats.get(url) or {}
+            name = st.get("name") or url.rsplit("/", 1)[-1]
+            label = CHANNEL_KIND_LABELS["music"] if kind == "music" or role == "music" else CHANNEL_KIND_LABELS["trailer"]
+            details.append(f"{label} – {name} – {url}")
+            s = st.get("subscribers")
+            subs.append(f"{name}: " + (f"{s:,} ({short_count(s)})" if isinstance(s, int) and not st.get("rounded")
+                                       else st.get("subscribers_text") or (short_count(s) if s else "n/a")))
+            v = st.get("views")
+            views.append(f"{name}: " + (f"{v:,} ({short_count(v)})" if isinstance(v, int) else "n/a"))
+        if not t.validated:
+            status = "Validated – no IMDb/TMDB match; check the title spelling or add the IMDb ID"
+        elif not channels:
+            status = "Validated – no official YouTube channel found"
+        else:
+            status = "Validated"
+        row = {**base, "Distributor": ", ".join(dist) or t.network, "Cast": t.cast, "Producer": t.produced_by,
+               "Official Trailer": t.trailer_url, "YouTube Channel Details": "\n".join(details),
+               "Channel Subscribers": "\n".join(subs), "Channel Total Views": "\n".join(views),
+               "Validation Status": status}
+        return {c: row.get(c) or "—" for c in VALIDATION_COLUMNS}
+
+    def _channel_stats(self, urls: list[str], api_key: str, progress) -> dict[str, dict]:
+        """Subscribers and total views per channel URL: YouTube Data API when a key is set (exact counts),
+        else the channel's /about page (subscribers rounded by YouTube, views exact)."""
+        urls = urls[:CHANNEL_STATS_MAX]
+        out: dict[str, dict] = {}
+        if not urls:
+            return out
+        progress(90, f"YouTube: subscribers and views for {len(urls)} channels")
+        api_ok = bool(api_key)
+
+        def via_api(url: str) -> dict | None:
+            m = re.search(r"/channel/(UC[\w-]+)", url)
+            h = re.search(r"/(@[^/?#]+)", url)
+            params = {"part": "snippet,statistics", "key": api_key}
+            if m:
+                params["id"] = m.group(1)
+            elif h:
+                params["forHandle"] = h.group(1)
+            else:
+                return None
+            data = self._get_json(YT_API_CHANNELS, params)
+            items = data.get("items") or []
+            if not items:
+                return None
+            st = items[0].get("statistics") or {}
+            subs = None if st.get("hiddenSubscriberCount") else int(st.get("subscriberCount") or 0)
+            return {"name": items[0]["snippet"].get("title", ""), "subscribers": subs,
+                    "subscribers_text": "hidden" if subs is None else "", "views": int(st.get("viewCount") or 0)}
+
+        def via_page(url: str) -> dict | None:
+            try:
+                return parse_channel_about(self.http.get_text(url.rstrip("/") + "/about"))
+            except Exception:
+                return None
+
+        def one(url: str) -> None:
+            nonlocal api_ok
+            res = None
+            if api_ok:
+                try:
+                    res = via_api(url)
+                except Exception:
+                    api_ok = False                  # quota / bad key -> fall back to the page for the rest
+            if res is None:
+                res = via_page(url)
+                if res:
+                    res["rounded"] = True
+            if res:
+                out[url] = res
+
+        with ThreadPoolExecutor(max_workers=YOUTUBE_WORKERS) as pool:
+            list(pool.map(one, urls))
+        missing = len(urls) - len(out)
+        if missing:
+            self.notes.append(f"Channel stats unavailable for {missing} of {len(urls)} channels"
+                              + ("" if api_key else " – add a YouTube API key for exact counts") + ".")
         return out
 
     def _cbfc(self, titles, today, progress) -> None:

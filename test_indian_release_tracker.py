@@ -642,3 +642,73 @@ class DropdownFormTests(unittest.TestCase):
                                                            youtube_scope="none", check_cbfc=False, today=TODAY)
         self.assertTrue(snap["sections"][0]["rows"])
         self.assertNotIn("Released", {r["Release Status"] for r in snap["sections"][0]["rows"]})
+
+
+ABOUT_PAGE = ('<script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"title":"Aditya Music"}},'
+              '"onResponseReceivedEndpoints":[{"aboutChannelViewModel":{"subscriberCountText":"38.2M subscribers",'
+              '"viewCountText":"27,812,345,678 views"}}]};</script>')
+
+
+class ValidationHttp(FakeHttp):
+    def get_text(self, url):
+        if "youtube.com/results" in url:
+            if "songs" in url or "jukebox" in url:
+                return yt_page([("m1", "Mysaa Full Songs Jukebox", "Aditya Music", True)])
+            return yt_page([("t1", "Mysaa Official Trailer", "Aditya Music", True)])
+        if url.endswith("/about"):
+            return ABOUT_PAGE
+        raise RuntimeError("blocked")
+
+
+class TitleValidationTests(unittest.TestCase):
+    def test_expiry_rule(self):
+        from app.services.indian_release_tracker import validation_expired
+        self.assertTrue(validation_expired("2026-09-28", TODAY))      # 31 days
+        self.assertFalse(validation_expired("2026-09-29", TODAY))     # 30 days
+        self.assertFalse(validation_expired("2026-12-25", TODAY))     # upcoming
+        self.assertFalse(validation_expired(None, TODAY))             # TBA
+
+    def test_about_page_and_counts(self):
+        from app.services.indian_release_tracker import parse_channel_about, parse_count, short_count
+        st = parse_channel_about(ABOUT_PAGE)
+        self.assertEqual((st["name"], st["subscribers"], st["views"]), ("Aditya Music", 38_200_000, 27_812_345_678))
+        self.assertIsNone(parse_channel_about("<html>consent</html>"))
+        self.assertEqual(parse_count("1.2K subscribers"), 1200)
+        self.assertEqual(short_count(27_812_345_678), "27.8B")
+
+    def test_validate_upload(self):
+        from app.services.indian_release_tracker import VALIDATION_COLUMNS, VALIDATION_EXPIRED_MESSAGE
+        svc = IndianReleaseTrackerService(ValidationHttp())
+        snap = svc.validate_titles(bulk_text="Mysaa | Telugu | 2026-11-27\nOld Show Season 1 | Hindi | 2026-08-01\n"
+                                             "Kohrra Season 2 | Hindi | 2026-10-20", today=TODAY)
+        sec = snap["sections"][0]
+        self.assertEqual(sec["columns"], VALIDATION_COLUMNS)
+        rows = {r["Title Name"]: r for r in sec["rows"]}
+        self.assertEqual(rows["Old Show Season 1"]["Validation Status"], VALIDATION_EXPIRED_MESSAGE)
+        self.assertEqual(rows["Old Show Season 1"]["YouTube Channel Details"], "—")
+        self.assertNotEqual(rows["Kohrra Season 2"]["Validation Status"], VALIDATION_EXPIRED_MESSAGE)   # 9 days ago
+        m = rows["Mysaa"]
+        self.assertEqual(m["Release Year"], "2026")
+        self.assertIn("Official music channel – Aditya Music – https://www.youtube.com/@Aditya Music", m["YouTube Channel Details"])
+        self.assertEqual(m["Channel Subscribers"], "Aditya Music: 38.2M")
+        self.assertEqual(m["Channel Total Views"], "Aditya Music: 27,812,345,678 (27.8B)")
+        self.assertEqual(m["Official Trailer"], "https://www.youtube.com/watch?v=t1")
+        self.assertIn("1 not validated", snap["summary"])
+
+
+class ChannelStatsApiTests(unittest.TestCase):
+    def test_api_counts(self):
+        svc = IndianReleaseTrackerService(ValidationHttp())
+        seen = []
+        def fake(url, params=None, headers=None):
+            seen.append(params)
+            return {"items": [{"snippet": {"title": "T-Series"},
+                               "statistics": {"subscriberCount": "301000000", "viewCount": "310000000000"}}]}
+        svc._get_json = fake
+        out = svc._channel_stats(["https://www.youtube.com/@tseries", "https://www.youtube.com/channel/UCq-Fj5jknLsUf-MWSy4_brA"],
+                                 "KEY", lambda p, m: None)
+        self.assertEqual(out["https://www.youtube.com/@tseries"]["subscribers"], 301_000_000)
+        self.assertEqual({p.get("forHandle") or p.get("id") for p in seen}, {"@tseries", "UCq-Fj5jknLsUf-MWSy4_brA"})
+        row = IndianReleaseTrackerService._validation_row(
+            Title("X", youtube_channels=["https://www.youtube.com/@tseries"], youtube_roles=["music"], validated="IMDb"), out, TODAY)
+        self.assertEqual(row["Channel Subscribers"], "T-Series: 301,000,000 (301M)")

@@ -220,6 +220,29 @@
 })();
 </script>
 
+<section class="app-panel irt" aria-label="Validate a title list">
+  <form class="validator-form" hx-post="/indian-release-tracker/validate" hx-target="#workspace" hx-swap="outerHTML" enctype="multipart/form-data">
+    <fieldset class="irt-block">
+      <legend>Validate a title list</legend>
+      <p class="irt-hint" style="margin:0 0 10px">Upload an Excel file of movies / TV shows. Each title gets its IMDb TT code, distributor, cast,
+        producer and release year, plus its official trailer and music-company YouTube channels with each channel's subscribers and total views.
+        <strong>Titles released more than 30 days ago are not validated</strong> (movies and TV shows).</p>
+      <div class="irt-row">
+        <label class="irt-field"><span>Title list (.xlsx / .csv)</span>
+          <input type="file" name="validate_file" accept=".xlsx,.xlsm,.csv"></label>
+        <label class="irt-field"><span>YouTube API key (optional{% if youtube_api_enabled %}; configured key used if blank{% endif %})</span>
+          <input type="password" name="youtube_api_key" autocomplete="off" placeholder="For exact subscriber / view counts"></label>
+      </div>
+      <details style="margin-top:10px">
+        <summary>Or paste titles instead</summary>
+        <textarea name="validate_text" spellcheck="false" placeholder="Title | Language | Release date or year | IMDb ID&#10;Kantara Chapter 1 | Kannada | 2025&#10;Akka | Hindi | | tt29625288"></textarea>
+      </details>
+      <p class="irt-hint">Columns read from the file: <b>Title</b> (required), and if present Language, Release date / Year, IMDb ID, Category.</p>
+    </fieldset>
+    <button class="primary-button validator-submit-button" type="submit">Validate titles</button>
+  </form>
+</section>
+
 <details class="app-panel irt" aria-label="Source coverage">
   <summary>Sources used (click to show)</summary>
   <div class="panel-heading">

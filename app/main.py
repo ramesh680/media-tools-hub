@@ -233,6 +233,28 @@ async def start_indian_release_tracker(request: Request, bulk_file: UploadFile |
     return _progress_response(request, job.to_dict())
 
 
+@app.post("/indian-release-tracker/validate", response_class=HTMLResponse)
+async def validate_indian_release_titles(request: Request, validate_file: UploadFile | None = File(None)) -> HTMLResponse:
+    """Upload an Excel/CSV of titles -> IMDb TT code, distributor, cast, producer, release year and the official
+    trailer + music YouTube channels with subscribers and total views (titles released > 30 days ago are skipped)."""
+    form = await request.form()
+    filename = validate_file.filename if validate_file and validate_file.filename else ""
+    file_content = await validate_file.read() if validate_file and validate_file.filename else None
+    bulk_text = str(form.get("validate_text") or "")
+    if not file_content and not bulk_text.strip():
+        return _error_response(request, "Title list needed",
+                               "Upload an Excel (.xlsx) or CSV file with a Title column, or paste titles, then validate again.")
+    job = job_manager.start(
+        "indian_release_validation",
+        lambda progress: IndianReleaseTrackerService(
+            http_client, settings.youtube_api_key, settings.tmdb_api_key,
+            settings.tmdb_read_access_token, settings.omdb_api_key, imdb_service).validate_titles(
+            file_content=file_content, filename=filename, bulk_text=bulk_text,
+            api_key_override=str(form.get("youtube_api_key") or ""), progress=progress),
+    )
+    return _progress_response(request, job.to_dict())
+
+
 @app.post("/imdb-verifier/start", response_class=HTMLResponse)
 async def start_imdb_verifier(
     request: Request,
