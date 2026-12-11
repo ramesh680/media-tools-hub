@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs
 import json
@@ -188,20 +189,23 @@ async def start_indian_release_tracker(request: Request, bulk_file: UploadFile |
     file_content = await bulk_file.read() if bulk_file and bulk_file.filename else None
     bulk_text = str(form.get("bulk_text") or "")
     title_name = str(form.get("title_name") or "").strip()
+    imdb_code = str(form.get("imdb_code") or "").strip()
+    if imdb_code and not re.search(r"tt\d{5,}", imdb_code):
+        return _error_response(request, "Check the IMDb code", "IMDb tt codes look like tt1234567 (or paste the IMDb title URL).")
     release_type = str(form.get("release_type") or "both")
     custom_start = str(form.get("custom_start") or "")
     custom_end = str(form.get("custom_end") or "")
     if "release_year" in form:                 # dropdown form: Release Year drives the window
         mode, year_start, year_end = window_for_year(str(form.get("release_year") or "all"), date.today())
         custom_start, custom_end = (year_start, year_end) if year_start else (custom_start, custom_end)
-        if (file_content or bulk_text.strip()) and not title_name:
+        if (file_content or bulk_text.strip()) and not (title_name or imdb_code):
             mode = "4"                         # an uploaded / pasted list = only those titles
     else:                                      # older form: explicit run mode 1-5
         mode = str(form.get("mode") or "2")
     if mode == "4" and not file_content and not bulk_text.strip():
         return _error_response(request, "Title list needed",
                                "Upload a CSV/Excel list or paste titles (Advanced options), or type a Title name, then run again.")
-    if mode != "4" and not title_name:
+    if mode != "4" and not (title_name or imdb_code):
         s, e, k = resolve_window(mode, date.today(), custom_start, custom_end)
         if apply_release_type(s, e, k, release_type, date.today())[0] is None:
             return _error_response(request, "Nothing to search",
@@ -228,6 +232,11 @@ async def start_indian_release_tracker(request: Request, bulk_file: UploadFile |
             release_type=release_type,
             title_query=title_name,
             music_scope=str(form.get("music_scope") or "include"),
+            imdb_query=imdb_code,
+            distributor=str(form.get("distributor") or ""),
+            cast=str(form.get("cast") or ""),
+            producer=str(form.get("producer") or ""),
+            channel_query=str(form.get("youtube_channel") or ""),
         ),
     )
     return _progress_response(request, job.to_dict())

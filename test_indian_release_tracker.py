@@ -712,3 +712,40 @@ class ChannelStatsApiTests(unittest.TestCase):
         row = IndianReleaseTrackerService._validation_row(
             Title("X", youtube_channels=["https://www.youtube.com/@tseries"], youtube_roles=["music"], validated="IMDb"), out, TODAY)
         self.assertEqual(row["Channel Subscribers"], "T-Series: 301,000,000 (301M)")
+
+
+class SearchFilterTests(unittest.TestCase):
+    def test_credit_filters(self):
+        from app.services.indian_release_tracker import search_filter_match
+        t = Title("Kantara Chapter 1", cast="Rishab Shetty, Rukmini Vasanth", produced_by="Vijay Kiragandur",
+                  studio="Hombale Films", network="Prime Video")
+        t.credits = {"distributor": ["AA Films", "Prime Video"]}
+        self.assertTrue(search_filter_match(t, distributor="aa films", cast="rishab", producer="Hombale"))
+        self.assertTrue(search_filter_match(t))
+        self.assertFalse(search_filter_match(t, cast="Prabhas"))
+        self.assertFalse(search_filter_match(t, distributor="Netflix"))
+
+    def test_channel_filter_and_columns(self):
+        from app.services.indian_release_tracker import channel_filter_match
+        t = Title("Mysaa", youtube_channels=["https://www.youtube.com/@UnFormulaFilms"], youtube_roles=["studio"],
+                  music_channels=["https://www.youtube.com/@adityamusic"])
+        t.channel_stats = {"https://www.youtube.com/@adityamusic": {"name": "Aditya Music", "subscribers": 38_200_000,
+                                                                    "subscribers_text": "38.2M", "views": 27_800_000_000,
+                                                                    "rounded": True}}
+        self.assertTrue(channel_filter_match(t, "Aditya Music"))
+        self.assertTrue(channel_filter_match(t, "https://www.youtube.com/@UnFormulaFilms"))
+        self.assertFalse(channel_filter_match(t, "T-Series"))
+        row = t.row()
+        self.assertEqual(row["YouTube Channel Details"].split("\n"),
+                         ["Official trailer channel – @UnFormulaFilms – https://www.youtube.com/@UnFormulaFilms",
+                          "Official music channel – Aditya Music – https://www.youtube.com/@adityamusic"])
+        self.assertEqual(row["Channel Subscribers"].split("\n"), ["@UnFormulaFilms: n/a", "Aditya Music: 38.2M"])
+        self.assertEqual(row["Channel Total Views"].split("\n")[1], "Aditya Music: 27,800,000,000 (27.8B)")
+        for col in ("Distributor", "YouTube Channel Details", "Channel Subscribers", "Channel Total Views"):
+            self.assertIn(col, TITLE_COLUMNS)
+
+    def test_imdb_code_search(self):
+        snap = IndianReleaseTrackerService(FakeHttp()).run(mode="1", imdb_query="https://www.imdb.com/title/tt0321968/",
+                                                           youtube_scope="none", music_scope="none", check_cbfc=False, today=TODAY)
+        rows = snap["sections"][0]["rows"]
+        self.assertEqual([r["IMDb ID"] for r in rows], ["tt0321968"])

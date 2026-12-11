@@ -115,8 +115,9 @@ LANGUAGE_STATES = {"Urdu": "J&K, Telangana, UP", "Konkani": "Goa", "Rajasthani":
 
 TITLE_COLUMNS = [
     "Title Name", "IMDb ID", "Category", "Release Date", "Release Status", "Genre", "Language",
-    "Produce by", "Studio", "Network", "Director", "Cast", "Teaser / Trailer on YouTube",
-    "Top YouTube Channels", "YouTube Channel Roles", "Official Music Channels", "Type / Platform", "Certificate Type", "Certificate No.", "Duration",
+    "Produce by", "Studio", "Network", "Distributor", "Director", "Cast", "Teaser / Trailer on YouTube",
+    "Top YouTube Channels", "YouTube Channel Roles", "Official Music Channels",
+    "YouTube Channel Details", "Channel Subscribers", "Channel Total Views", "Type / Platform", "Certificate Type", "Certificate No.", "Duration",
     "CBFC Office", "Origin", "OTT Window (Pay 1 / Library)", "Source",
 ]
 COVERAGE_COLUMNS = ["Title", "IMDb ID", "Language", "Year", "Origin", "Window", "Wikidata",
@@ -544,6 +545,7 @@ class Title:
     youtube_channels: list[str] = field(default_factory=list)
     youtube_roles: list[str] = field(default_factory=list)
     music_channels: list[str] = field(default_factory=list)
+    channel_stats: dict[str, dict] = field(default_factory=dict)   # channel URL -> name / subscribers / views
     type_platform: str = "Film – Theatrical"
     certificate_type: str = ""
     certificate_no: str = ""
@@ -578,6 +580,9 @@ class Title:
             "Cast": self.cast, "Teaser / Trailer on YouTube": trailer, "Top YouTube Channels": chans,
             "YouTube Channel Roles": "\n".join(ROLE_LABELS.get(r, r) for r in self.youtube_roles),
             "Official Music Channels": "\n".join(f"{c}|{self.title}" for c in self.music_channels),
+            "Distributor": ", ".join(list(dict.fromkeys(n for n in self.credits.get("distributor", []) if n))[:4]) or net,
+            **dict(zip(("YouTube Channel Details", "Channel Subscribers", "Channel Total Views"),
+                       channel_cells(self, self.channel_stats))),
             "Type / Platform": self.type_platform, "Certificate Type": self.certificate_type,
             "Certificate No.": self.certificate_no, "Duration": self.duration,
             "CBFC Office": self.cbfc_office, "Origin": self.origin,
@@ -585,6 +590,46 @@ class Title:
             "Source": "\n".join(self.source_urls) or self.source,
         }
         return {k: (v if v else "—") for k, v in values.items()}
+
+
+def channel_cells(t: "Title", stats: dict[str, dict]) -> tuple[str, str, str]:
+    """(details, subscribers, views) – one line per official trailer / music channel, same order in all three."""
+    channels = [(u, r) for u, r in zip(t.youtube_channels, t.youtube_roles + [""] * len(t.youtube_channels))] + \
+               [(u, "music") for u in t.music_channels if u not in t.youtube_channels]
+    details, subs, views = [], [], []
+    for url, role in channels:
+        st = stats.get(url) or {}
+        name = st.get("name") or url.rsplit("/", 1)[-1]
+        label = "Official music channel" if role == "music" else "Official trailer channel"
+        details.append(f"{label} – {name} – {url}")
+        n = st.get("subscribers")
+        subs.append(f"{name}: " + (f"{n:,} ({short_count(n)})" if isinstance(n, int) and not st.get("rounded")
+                                   else st.get("subscribers_text") or (short_count(n) if n else "n/a")))
+        v = st.get("views")
+        views.append(f"{name}: " + (f"{v:,} ({short_count(v)})" if isinstance(v, int) else "n/a"))
+    return "\n".join(details), "\n".join(subs), "\n".join(views)
+
+
+def search_filter_match(t: "Title", distributor: str = "", cast: str = "", producer: str = "") -> bool:
+    """Search filters: every filled-in field must appear (case/spacing-insensitive) in the title's credits."""
+    def has(needle: str, *hay) -> bool:
+        k = norm(needle)
+        return not k or any(k in norm(h) for h in hay if h)
+    return (has(distributor, t.network, *t.credits.get("distributor", []))
+            and has(cast, t.cast, *t.credits.get("actor", []))
+            and has(producer, t.produced_by, t.studio, *t.credits.get("producer", []), *t.credits.get("studio", [])))
+
+
+def channel_filter_match(t: "Title", channel: str) -> bool:
+    """YouTube channel filter: a channel name or URL/handle among the title's official trailer / music channels."""
+    k = norm(channel.replace("https://", "").replace("www.youtube.com/", ""))
+    if not k:
+        return True
+    for url in t.youtube_channels + t.music_channels:
+        name = (t.channel_stats.get(url) or {}).get("name", "")
+        if k in norm(url.rsplit("/", 1)[-1]) or (name and (k in norm(name) or channel_matches(name, channel))):
+            return True
+    return False
 
 
 ROLE_LABELS = {"studio_channel": "Studio (official channel)", "studio": "Studio", "producer": "Producer", "distributor": "Distributor", "network": "Network / OTT",
@@ -1231,7 +1276,8 @@ class IndianReleaseTrackerService:
             file_content: bytes | None = None, filename: str = "", bulk_text: str = "",
             api_key_override: str = "", notes: str = "", progress: ProgressCallback | None = None,
             today: date | None = None, release_type: str = "both", title_query: str = "",
-            music_scope: str = "include") -> dict[str, Any]:
+            music_scope: str = "include", imdb_query: str = "", distributor: str = "", cast: str = "",
+            producer: str = "", channel_query: str = "") -> dict[str, Any]:
         progress = progress or (lambda p, m: None)
         today = today or date.today()
         self.notes = []
@@ -1239,11 +1285,12 @@ class IndianReleaseTrackerService:
         languages = [l for l in (languages or INDIAN_LANGUAGES) if l in INDIAN_LANGUAGES] or INDIAN_LANGUAGES
         start, end, keep_tba = resolve_window(mode, today, custom_start, custom_end)
         title_query = clean(title_query)
-        if title_query:                         # one title: looked up like an uploaded list, window ignored
+        imdb_query = (re.search(r"tt\d{5,}", imdb_query or "") or [""])[0]
+        if title_query or imdb_query:           # one title: looked up like an uploaded list, window ignored
             hint_lang = languages[0] if len(languages) == 1 else ""
             year_hint = str(start.year) if mode == "5" and start and end and start.year == end.year else ""
             mode = "4"
-            bulk_text = f"{title_query} | {hint_lang} | {year_hint}\n" + (bulk_text or "")
+            bulk_text = f"{title_query or imdb_query} | {hint_lang} | {year_hint} | {imdb_query}\n" + (bulk_text or "")
             start, end, keep_tba = None, None, True
         elif mode != "4":
             start, end, keep_tba = apply_release_type(start, end, keep_tba, release_type, today)
@@ -1289,9 +1336,27 @@ class IndianReleaseTrackerService:
         merged = merge_titles([merged])                       # same IMDb ID found under two names
         titles = filter_window(merged, start, end, keep_tba, only_list)
         titles.sort(key=lambda t: (t.sort_date or "9999-12-31", t.title.lower()))
+        filters = {"Distributor": distributor, "Cast": cast, "Producer": producer}
+        if any(clean(v) for v in filters.values()):
+            before = len(titles)
+            titles = [t for t in titles if search_filter_match(t, distributor, cast, producer)]
+            self.notes.append("Search filters (" + ", ".join(f"{k}: {clean(v)}" for k, v in filters.items() if clean(v))
+                              + f") kept {len(titles)} of {before} titles.")
+        channel_query = clean(channel_query)
+        if channel_query and youtube_scope == "none":
+            youtube_scope = "all"               # the channel filter needs the channel lookup
 
-        self._youtube(titles, youtube_scope, today, api_key_override or self.youtube_api_key, progress,
-                      music=music_scope != "none")
+        api_key = api_key_override or self.youtube_api_key
+        self._youtube(titles, youtube_scope, today, api_key, progress, music=music_scope != "none" or bool(channel_query))
+        urls = list(dict.fromkeys(u for t in titles for u in t.youtube_channels + t.music_channels))
+        stats = self._channel_stats(urls, api_key, progress)
+        for t in titles:
+            t.channel_stats = {u: stats[u] for u in t.youtube_channels + t.music_channels if u in stats}
+        if channel_query:
+            before = len(titles)
+            titles = [t for t in titles if channel_filter_match(t, channel_query)]
+            self.notes.append(f"YouTube channel filter “{channel_query}” kept {len(titles)} of {before} titles "
+                              "(only titles whose official channels were looked up can match).")
         if check_cbfc:
             self._cbfc(titles, today, progress)
 
@@ -1299,7 +1364,7 @@ class IndianReleaseTrackerService:
         rows = [t.row() for t in titles]
         movie_rows = [r for r in rows if r["Category"] == "Movie"]
         tv_rows = [r for r in rows if r["Category"] != "Movie"]
-        window_text = (f"title search “{title_query}”" if title_query else "your title list only" if only_list else
+        window_text = (f"title search “{title_query or imdb_query}”" if (title_query or imdb_query) else "your title list only" if only_list else
                        f"{start:%d %b %Y} → {end:%d %b %Y}" + (" + Date TBA titles" if keep_tba else "")
                        + (f", {RELEASE_TYPES[release_type].lower()}" if release_type in ("pre", "post") else ""))
         movies = sum(t.category == "Movie" for t in titles)
@@ -1689,6 +1754,8 @@ class IndianReleaseTrackerService:
                 t.imdb_id = ""                       # different title with the same name
                 rejected += 1
                 continue
+            if re.fullmatch(r"tt\d+", t.title) and ref.title:
+                t.title = ref.title             # searched by IMDb tt code only
             t.category = ref.category if not t.season_row else "TV Show"
             if ref.sort_date and not t.season_row and t.sort_date != ref.sort_date:
                 if t.sort_date and t.sort_date[:4] != ref.sort_date[:4]:
@@ -1881,6 +1948,8 @@ class IndianReleaseTrackerService:
                 and abs(int(t.sort_date[:4]) - int(raw[:4])) > 1):
             return                                            # TMDB found a different title of the same name
         t.add_url(f"https://www.themoviedb.org/{kind}/{tid}")
+        if re.fullmatch(r"tt\d+", t.title) and ref.title:
+            t.title = ref.title                               # searched by IMDb tt code only
         if not t.validated:
             t.category = "TV Show" if kind == "tv" else "Movie"
             if not t.produced_by:
@@ -2379,19 +2448,8 @@ class IndianReleaseTrackerService:
             row = {**base, "Validation Status": VALIDATION_EXPIRED_MESSAGE}
             return {c: row.get(c) or "—" for c in VALIDATION_COLUMNS}
         dist = list(dict.fromkeys(n for n in t.credits.get("distributor", []) if n))[:4]
-        channels = [(u, "trailer") for u in t.youtube_channels] + \
-                   [(u, "music") for u in t.music_channels if u not in t.youtube_channels]
-        details, subs, views = [], [], []
-        for (url, kind), role in zip(channels, t.youtube_roles + ["music"] * len(channels)):
-            st = stats.get(url) or {}
-            name = st.get("name") or url.rsplit("/", 1)[-1]
-            label = CHANNEL_KIND_LABELS["music"] if kind == "music" or role == "music" else CHANNEL_KIND_LABELS["trailer"]
-            details.append(f"{label} – {name} – {url}")
-            s = st.get("subscribers")
-            subs.append(f"{name}: " + (f"{s:,} ({short_count(s)})" if isinstance(s, int) and not st.get("rounded")
-                                       else st.get("subscribers_text") or (short_count(s) if s else "n/a")))
-            v = st.get("views")
-            views.append(f"{name}: " + (f"{v:,} ({short_count(v)})" if isinstance(v, int) else "n/a"))
+        channels = t.youtube_channels or t.music_channels
+        det, subs, views = channel_cells(t, stats)
         if not t.validated:
             status = "Validated – no IMDb/TMDB match; check the title spelling or add the IMDb ID"
         elif not channels:
@@ -2399,8 +2457,8 @@ class IndianReleaseTrackerService:
         else:
             status = "Validated"
         row = {**base, "Distributor": ", ".join(dist) or t.network, "Cast": t.cast, "Producer": t.produced_by,
-               "Official Trailer": t.trailer_url, "YouTube Channel Details": "\n".join(details),
-               "Channel Subscribers": "\n".join(subs), "Channel Total Views": "\n".join(views),
+               "Official Trailer": t.trailer_url, "YouTube Channel Details": det,
+               "Channel Subscribers": subs, "Channel Total Views": views,
                "Validation Status": status}
         return {c: row.get(c) or "—" for c in VALIDATION_COLUMNS}
 

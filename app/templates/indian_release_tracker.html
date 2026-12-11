@@ -42,6 +42,10 @@
   /* dropdown filter bar */
   .irt-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px 14px; align-items: start; }
   .irt-filters .irt-title { grid-column: 1 / -1; }
+  @media (min-width: 900px) {
+    .irt-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .irt-filters .irt-channel { grid-column: span 3; }
+  }
   .irt-field { display: grid; gap: 5px; }
   .irt-field > span { color: var(--muted); font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
   .irt input[type=text] { font-size: 0.88rem; padding: 7px 10px; }
@@ -66,10 +70,48 @@
 <section class="app-panel irt" aria-label="Indian release tracker panel">
   <form class="validator-form" hx-post="/indian-release-tracker/start" hx-target="#workspace" hx-swap="outerHTML" enctype="multipart/form-data">
     <fieldset class="irt-block">
+      <legend>Advanced options</legend>
+      <div class="irt-row">
+        <label><span>Category</span>
+          <select name="include_tv">
+            <option value="on" selected>Movies + TV shows</option>
+            <option value="off">Movies only</option>
+          </select></label>
+        <label><span>CBFC certificates</span>
+          <select name="check_cbfc">
+            <option value="on" selected>Check</option>
+            <option value="off">Skip</option>
+          </select></label>
+        <label><span>YouTube API key (optional{% if youtube_api_enabled %}; configured key used if blank{% endif %})</span>
+          <input type="password" name="youtube_api_key" autocomplete="off" placeholder="For exact subscriber / view counts, or if YouTube blocks the server"></label>
+      </div>
+      <div style="margin-top:10px; display:grid; gap:8px">
+        <label class="irt-field"><span>Many titles? Upload a list (.csv / .xlsx) – only these titles are looked up</span>
+          <input type="file" name="bulk_file" accept=".csv,.xlsx,.xlsm"></label>
+      </div>
+      <div class="irt-row" style="margin-top:10px">
+        <label class="irt-field"><span>Or paste titles instead</span>
+          <textarea name="bulk_text" spellcheck="false" placeholder="Title | Language | Release date or year | IMDb ID&#10;Deep Jele Jai | Bengali | 1959 | tt0321968"></textarea></label>
+        <label class="irt-field"><span>Comments (added to the run summary)</span>
+          <textarea name="notes" spellcheck="false" placeholder="e.g. Telugu and Tamil only, Movies only"></textarea></label>
+      </div>
+      <p class="irt-hint">Today: {{ today_iso }} · <a href="/indian-release-tracker/diagnostics" target="_blank" rel="noopener">Source self-test</a></p>
+    </fieldset>
+
+    <fieldset class="irt-block">
       <legend>Search</legend>
       <div class="irt-filters">
         <label class="irt-field irt-title"><span>Title name</span>
           <input type="text" name="title_name" autocomplete="off" placeholder="Optional – e.g. Kantara Chapter 1 (leave blank to list every title)"></label>
+
+        <label class="irt-field"><span>IMDb tt code</span>
+          <input type="text" name="imdb_code" autocomplete="off" placeholder="e.g. tt29625288 or IMDb URL"></label>
+        <label class="irt-field"><span>Distributor</span>
+          <input type="text" name="distributor" autocomplete="off" placeholder="e.g. Netflix, PVR Inox, AA Films"></label>
+        <label class="irt-field"><span>Cast</span>
+          <input type="text" name="cast" autocomplete="off" placeholder="e.g. Rishab Shetty"></label>
+        <label class="irt-field"><span>Producer</span>
+          <input type="text" name="producer" autocomplete="off" placeholder="e.g. Hombale Films"></label>
 
         <label class="irt-field"><span>Release type</span>
           <select name="release_type">
@@ -118,6 +160,9 @@
             <option value="include" selected>Include (songs &amp; jukebox)</option>
             <option value="none">Skip</option>
           </select></label>
+
+        <label class="irt-field irt-title irt-channel"><span>YouTube channel (official music company / official trailer channel)</span>
+          <input type="text" name="youtube_channel" autocomplete="off" placeholder="Optional – e.g. T-Series, Aditya Music, @NetflixIndiaOfficial or a channel URL"></label>
       </div>
 
       <div class="irt-row" id="irt-custom" hidden style="margin-top:10px">
@@ -128,36 +173,6 @@
       <p class="irt-hint" id="irt-rule">IMDb rule: <a id="irt-rule-link" href="#" target="_blank" rel="noopener"></a></p>
     </fieldset>
 
-    <details>
-      <summary>Advanced options</summary>
-      <div class="irt-row">
-        <label><span>Category</span>
-          <select name="include_tv">
-            <option value="on" selected>Movies + TV shows</option>
-            <option value="off">Movies only</option>
-          </select></label>
-        <label><span>CBFC certificates</span>
-          <select name="check_cbfc">
-            <option value="on" selected>Check</option>
-            <option value="off">Skip</option>
-          </select></label>
-        <label><span>YouTube API key (optional{% if youtube_api_enabled %}; configured key used if blank{% endif %})</span>
-          <input type="password" name="youtube_api_key" autocomplete="off" placeholder="Only used if YouTube blocks the server"></label>
-      </div>
-      <div style="margin-top:10px; display:grid; gap:8px">
-        <label class="irt-field"><span>Many titles? Upload a list (.csv / .xlsx) – only these titles are looked up</span>
-          <input type="file" name="bulk_file" accept=".csv,.xlsx,.xlsm"></label>
-        <details>
-          <summary>Or paste titles instead</summary>
-          <textarea name="bulk_text" spellcheck="false" placeholder="Title | Language | Release date or year | IMDb ID&#10;Deep Jele Jai | Bengali | 1959 | tt0321968"></textarea>
-        </details>
-        <details>
-          <summary>Comments (added to the run summary)</summary>
-          <textarea name="notes" spellcheck="false" placeholder="e.g. Telugu and Tamil only, Movies only"></textarea>
-        </details>
-      </div>
-      <p class="irt-hint">Today: {{ today_iso }} · <a href="/indian-release-tracker/diagnostics" target="_blank" rel="noopener">Source self-test</a></p>
-    </details>
 
     <button class="primary-button validator-submit-button" type="submit">Build tracker</button>
   </form>
@@ -192,7 +207,7 @@
 
   // ---- Release year + type -> window hint and IMDb rule ------------------------------------
   const apply = () => {
-    const year = form.release_year.value, type = form.release_type.value, title = form.title_name.value.trim();
+    const year = form.release_year.value, type = form.release_type.value, title = form.title_name.value.trim() || form.imdb_code.value.trim();
     form.querySelector("#irt-custom").hidden = year !== "custom";
     const first = new Date(today.getFullYear(), today.getMonth(), 1);
     let s, e, tba = false;
@@ -209,12 +224,15 @@
     const empty = isNaN(s) || isNaN(e) || s > e;
     if (title) hint.textContent = `Looks up “${title}” only` + (year.match(/^\d{4}$/) ? ` (released ${year})` : "") + " – release type and year range are not applied.";
     else if (empty) hint.textContent = "No titles of this release type in that year – pick another year or set Release type to Both.";
-    else hint.textContent = `Window: ${fmt(s)} → ${fmt(e)}` + (tba ? " + announced titles without a date" : "") + ".";
+    else hint.textContent = `Window: ${fmt(s)} → ${fmt(e)}` + (tba ? " + announced titles without a date" : "") + "."
+      + (["distributor", "cast", "producer", "youtube_channel"].some(n => form[n].value.trim()) ? " Only titles matching the Distributor / Cast / Producer / YouTube channel filters are kept." : "");
     rule.hidden = !!title || empty;
     if (!rule.hidden) link.href = link.textContent = {{ imdb_rule_template|tojson }}.replace("{START_DATE}", iso(s)).replace("{END_DATE}", iso(e));
   };
   ["release_year", "release_type", "custom_start", "custom_end"].forEach(n => form[n].addEventListener("change", apply));
   form.title_name.addEventListener("input", apply);
+  form.imdb_code.addEventListener("input", apply);
+  ["distributor", "cast", "producer", "youtube_channel"].forEach(n => form[n].addEventListener("input", apply));
   syncLangs(null);
   apply();
 })();
@@ -274,7 +292,7 @@
 
 <section id="workspace" class="workspace workspace-empty">
   <h2>Ready to build the tracker</h2>
-  <p>Results come as two tables (Movies, TV Shows), each downloadable as CSV, Excel, Google Sheets or a BDR ingest template.</p>
+  <p>Results come as tables (All titles, Movies, TV Shows) with official YouTube channels, subscribers and total views, each downloadable as CSV, Excel, Google Sheets or a BDR ingest template.</p>
 </section>
 
 {% include "partials/history_table.html" %}
