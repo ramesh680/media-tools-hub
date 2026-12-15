@@ -137,6 +137,17 @@
             </div>
           </details></div>
 
+        <div class="irt-field"><span>Source</span>
+          <details class="irt-ms" id="irt-src">
+            <summary><span class="irt-ms-label">All sources</span></summary>
+            <div class="irt-ms-panel">
+              <label class="irt-check irt-ms-all"><input type="checkbox" name="sources" value="all" checked> All sources</label>
+              {% for key, label in source_options.items() %}
+              <label class="irt-check"><input type="checkbox" name="sources" value="{{ key }}"> {{ label }}</label>
+              {% endfor %}
+            </div>
+          </details></div>
+
         <label class="irt-field"><span>Release year</span>
           <select name="release_year">
             <option value="all" selected>All years (2024 → {{ next_year_iso[:4] }})</option>
@@ -205,6 +216,24 @@
   document.addEventListener("click", e => { if (ms.open && !ms.contains(e.target)) ms.open = false; });
   document.addEventListener("keydown", e => { if (e.key === "Escape") ms.open = false; });
 
+  // ---- Source: multi-select dropdown ------------------------------------------------------
+  const src = form.querySelector("#irt-src"), srcLabel = src.querySelector(".irt-ms-label");
+  const srcAll = src.querySelector("input[value=all]");
+  const srcBoxes = [...src.querySelectorAll("input[name=sources]:not([value=all])")];
+  const srcName = c => c.parentElement.textContent.trim().split(" – ")[0].split(" (")[0];
+  const syncSrc = changed => {
+    if (changed === srcAll && srcAll.checked) srcBoxes.forEach(c => { c.checked = false; });
+    else if (changed && changed !== srcAll && changed.checked) srcAll.checked = false;
+    const picked = srcBoxes.filter(c => c.checked);
+    if (!picked.length || picked.length === srcBoxes.length) { srcAll.checked = true; srcBoxes.forEach(c => { c.checked = false; }); }
+    const names = srcBoxes.filter(c => c.checked).map(srcName);
+    srcLabel.textContent = srcAll.checked ? "All sources"
+      : names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
+  };
+  src.addEventListener("change", e => { if (e.target.name === "sources") { syncSrc(e.target); apply(); } });
+  document.addEventListener("click", e => { if (src.open && !src.contains(e.target)) src.open = false; });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") src.open = false; });
+
   // ---- Release year + type -> window hint and IMDb rule ------------------------------------
   const apply = () => {
     const year = form.release_year.value, type = form.release_type.value, title = form.title_name.value.trim() || form.imdb_code.value.trim();
@@ -225,7 +254,8 @@
     if (title) hint.textContent = `Looks up “${title}” only` + (year.match(/^\d{4}$/) ? ` (released ${year})` : "") + " – release type and year range are not applied.";
     else if (empty) hint.textContent = "No titles of this release type in that year – pick another year or set Release type to Both.";
     else hint.textContent = `Window: ${fmt(s)} → ${fmt(e)}` + (tba ? " + announced titles without a date" : "") + "."
-      + (["distributor", "cast", "producer", "youtube_channel"].some(n => form[n].value.trim()) ? " Only titles matching the Distributor / Cast / Producer / YouTube channel filters are kept." : "");
+      + (["distributor", "cast", "producer", "youtube_channel"].some(n => form[n].value.trim()) ? " Only titles matching the Distributor / Cast / Producer / YouTube channel filters are kept." : "")
+      + (srcAll.checked ? "" : ` Only titles found by: ${srcBoxes.filter(c => c.checked).map(srcName).join(", ")}.`);
     rule.hidden = !!title || empty;
     if (!rule.hidden) link.href = link.textContent = {{ imdb_rule_template|tojson }}.replace("{START_DATE}", iso(s)).replace("{END_DATE}", iso(e));
   };
@@ -234,6 +264,7 @@
   form.imdb_code.addEventListener("input", apply);
   ["distributor", "cast", "producer", "youtube_channel"].forEach(n => form[n].addEventListener("input", apply));
   syncLangs(null);
+  syncSrc(null);
   apply();
 })();
 </script>

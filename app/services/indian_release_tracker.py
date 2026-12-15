@@ -433,7 +433,7 @@ def imdb_rule_kinds(title_types: str = "") -> list[tuple[str, list[str]]]:
     tv = [x for x in ids if x in IMDB_TV_TYPES]
     return [k for k in (("Movie", movie), ("TV Show", tv)) if k[1]]
 IMDB_FIELDS = (
-    "id titleText{text} titleType{id} releaseDate{day month year} genres{genres{text}} "
+    "id titleText{text} titleType{id} releaseDate{day month year} releaseYear{year} genres{genres{text}} "
     "spokenLanguages{spokenLanguages{text}} countriesOfOrigin{countries{id}} "
     'inDate:releaseDates(first:5,filter:{countries:["IN"]}){edges{node{day month year}}} '
     'directors:credits(first:3,filter:{categories:["director"]}){edges{node{name{nameText{text}}}}} '
@@ -560,6 +560,8 @@ class Title:
     credits: dict[str, list[str]] = field(default_factory=dict)   # role -> names (for YouTube matching)
     validated: str = ""                                            # "IMDb" / "TMDB" when checked
     season_row: bool = False                                       # a new season of an older series
+    found_by: set[str] = field(default_factory=set)                # SOURCE_OPTIONS keys that returned it
+    imdb_window: bool = False                                      # returned by IMDb's search for this window
 
     def add_url(self, url: str) -> None:
         if url and url not in self.source_urls:
@@ -620,6 +622,39 @@ def search_filter_match(t: "Title", distributor: str = "", cast: str = "", produ
             and has(producer, t.produced_by, t.studio, *t.credits.get("producer", []), *t.credits.get("studio", [])))
 
 
+# Source filter (Search > Source): the sources this tool actually pulls titles from. Keys are stored on each
+# title as `found_by` when its source returns it, and merged across sources.
+SOURCE_OPTIONS = {
+    "imdb": "IMDb Advanced Search",
+    "imdb_list": "IMDb list – Most Anticipated Indian Movies",
+    "tmdb": "TMDB India discovery",
+    "wikipedia": "Wikipedia (film lists + OTT originals)",
+    "justwatch": "JustWatch India",
+    "sacnilk": "Sacnilk – upcoming movies",
+    "stage": "STAGE (stage.in)",
+    "cbfc": "CBFC website (certified titles)",
+    "uploaded": "Uploaded / pasted title list",
+}
+
+
+def clean_sources(values) -> list[str]:
+    """Valid source keys from the form; empty = every source."""
+    keys = [v for v in (values or []) if v in SOURCE_OPTIONS]
+    return [] if not keys or set(keys) == set(SOURCE_OPTIONS) else keys
+
+
+def source_filter_match(t: "Title", sources: list[str]) -> bool:
+    """True when the title was returned by at least one of the chosen sources."""
+    if not sources:
+        return True
+    found = set(t.found_by)
+    if t.from_list:
+        found.add("uploaded")
+    if t.certificate_no:
+        found.add("cbfc")
+    return bool(found & set(sources))
+
+
 def channel_filter_match(t: "Title", channel: str) -> bool:
     """YouTube channel filter: a channel name or URL/handle among the title's official trailer / music channels."""
     k = norm(channel.replace("https://", "").replace("www.youtube.com/", ""))
@@ -639,6 +674,19 @@ MERGE_FIELDS = ("imdb_id", "genre", "produced_by", "studio", "network", "directo
                 "trailer_url", "window", "certificate_type", "certificate_no", "duration", "cbfc_office")
 
 
+def imdb_status(d: date | None, release: str, today: date) -> str:
+    """Status for an IMDb date that may be only a year ("2026") or a month ("Nov 2026")."""
+    if d is None:
+        return "Date TBA"
+    if re.fullmatch(r"\d{4}", release):
+        end = date(d.year, 12, 31)
+    elif re.fullmatch(r"[A-Z][a-z]{2} \d{4}", release):
+        end = d + relativedelta(months=1) - timedelta(days=1)
+    else:
+        return status_for(d.isoformat(), today, "Tentative")
+    return "Released" if end <= today else "Tentative"
+
+
 def imdb_release(t: dict) -> tuple[date | None, str]:
     """Earliest India release date with a day, else IMDb's main release date."""
     best = None
@@ -654,7 +702,8 @@ def imdb_release(t: dict) -> tuple[date | None, str]:
         return best, best.strftime("%d %b %Y")
     rd = t.get("releaseDate") or {}
     if not rd.get("year"):
-        return None, "TBA (announced)"
+        year = (t.get("releaseYear") or {}).get("year")
+        return None, f"TBA ({year})" if year else "TBA (announced)"
     try:
         d = date(rd["year"], rd.get("month") or 1, rd.get("day") or 1)
     except ValueError:
@@ -844,6 +893,8 @@ def merge_titles(groups: list[list[Title]]) -> list[Title]:
             if hit is None:
                 key = (norm(t.title), (t.sort_date or "")[:4])
                 for cand in by_key.get(key, []):
+                    if cand.imdb_id and t.imdb_id and cand.imdb_id != t.imdb_id:
+                        continue                  # same name + year but two different IMDb titles
                     clang = re.split(r"[ (,/]", cand.language.strip())[0].lower()
                     if clang == lang or "unspecified" in (clang, lang) or lang in cand.language.lower():
                         hit = cand
@@ -862,6 +913,8 @@ def merge_titles(groups: list[list[Title]]) -> list[Title]:
                     hit.language = t.language
                 if t.category == "TV Show" and hit.category != "TV Show" and not hit.validated:
                     hit.category, hit.season_row = "TV Show", hit.season_row or t.season_row
+                hit.found_by |= t.found_by
+                hit.imdb_window = hit.imdb_window or t.imdb_window
                 if t.from_list:
                     hit.from_list = True
                     if t.window:
@@ -884,7 +937,10 @@ def filter_window(titles: list[Title], start: date | None, end: date | None, kee
         return [t for t in titles if t.from_list]
     lo = start.isoformat() if start else "0000-01-01"
     hi = end.isoformat() if end else "9999-12-31"
-    return [t for t in titles if t.from_list or (lo <= t.sort_date <= hi if t.sort_date else keep_tba)]
+    # IMDb's search matches a title whose release is only "2026" or "Nov 2026" (or has just a release year)
+    # when that period overlaps the window, so rows it returned for this window are always kept.
+    return [t for t in titles if t.from_list or t.imdb_window
+            or (lo <= t.sort_date <= hi if t.sort_date else keep_tba)]
 
 
 # --------------------------------------------------------------------------------------------
@@ -1277,11 +1333,12 @@ class IndianReleaseTrackerService:
             api_key_override: str = "", notes: str = "", progress: ProgressCallback | None = None,
             today: date | None = None, release_type: str = "both", title_query: str = "",
             music_scope: str = "include", imdb_query: str = "", distributor: str = "", cast: str = "",
-            producer: str = "", channel_query: str = "") -> dict[str, Any]:
+            producer: str = "", channel_query: str = "", sources: list[str] | None = None) -> dict[str, Any]:
         progress = progress or (lambda p, m: None)
         today = today or date.today()
         self.notes = []
         self.imdb_blocked = False
+        sources = clean_sources(sources)
         languages = [l for l in (languages or INDIAN_LANGUAGES) if l in INDIAN_LANGUAGES] or INDIAN_LANGUAGES
         start, end, keep_tba = resolve_window(mode, today, custom_start, custom_end)
         title_query = clean(title_query)
@@ -1306,21 +1363,31 @@ class IndianReleaseTrackerService:
         coverage: list[dict[str, str]] = []
         if not only_list:
             years = list(range(start.year, end.year + 1))
-            imdb_rows = self._imdb_advanced_search(start, end, include_tv, languages, today, progress)
-            groups.append(imdb_rows)
-            # IMDb's search (and the rule URL) matches a title on its FIRST release anywhere, so an Indian film
-            # that premiered at a foreign festival years earlier (e.g. Pyre: Tallinn 2024, India 30 Oct 2026)
-            # is missed. TMDB discovery by India release date always runs to close that gap.
-            groups.append(self._tmdb_discover(start, end, include_tv, languages, today, progress))
-            groups.append(self._wikipedia_films(languages, years, today, progress))
-            groups.append(self._imdb_lists(today, progress))
-            groups.append(self._justwatch(start, end, today, progress))
-            groups.append(self._listing_sites(languages, today, progress))
-            groups.append(self._stage(languages, today, progress))
-            if include_tv:
-                groups.append(self._wikipedia_tv(today, progress))
+            use = lambda key: not sources or key in sources        # noqa: E731
+            plan = [("imdb", lambda: self._imdb_advanced_search(start, end, include_tv, languages, today, progress)),
+                    # IMDb's search (and the rule URL) matches a title on its FIRST release anywhere, so an Indian
+                    # film that premiered at a foreign festival years earlier (e.g. Pyre: Tallinn 2024, India
+                    # 30 Oct 2026) is missed. TMDB discovery by India release date closes that gap.
+                    ("tmdb", lambda: self._tmdb_discover(start, end, include_tv, languages, today, progress)),
+                    ("wikipedia", lambda: self._wikipedia_films(languages, years, today, progress)
+                     + (self._wikipedia_tv(today, progress) if include_tv else [])),
+                    ("imdb_list", lambda: self._imdb_lists(today, progress)),
+                    ("justwatch", lambda: self._justwatch(start, end, today, progress)),
+                    ("sacnilk", lambda: self._listing_sites(languages, today, progress)),
+                    ("stage", lambda: self._stage(languages, today, progress))]
+            for key, fetch in plan:
+                if not use(key):
+                    continue
+                rows = fetch()
+                for r in rows:
+                    r.found_by.add(key)
+                groups.append(rows)
+            if sources and set(sources) <= {"imdb", "cbfc", "uploaded"} and "imdb" in sources and self.imdb_blocked:
+                self.notes.append("Source filter is IMDb only, but IMDb refused this server – pick TMDB too to get titles.")
         if listed:
             list_titles, coverage = self._resolve_list(listed, today, progress)
+            for r in list_titles:
+                r.found_by.add("uploaded")
             groups.append(list_titles)
 
         progress(50, "Merging sources")
@@ -1328,7 +1395,7 @@ class IndianReleaseTrackerService:
         # loose window first (validation can move a date by up to a year), then validate, then strict window
         if not only_list and start and end:
             lo, hi = (start - timedelta(days=400)).isoformat(), (end + timedelta(days=400)).isoformat()
-            merged = [t for t in merged if t.from_list or not t.sort_date or lo <= t.sort_date <= hi]
+            merged = [t for t in merged if t.from_list or t.imdb_window or not t.sort_date or lo <= t.sort_date <= hi]
         self._resolve_imdb_ids(merged, progress)
         self._imdb_validate(merged, today, progress)
         self._tmdb_enrich(merged, today, progress)
@@ -1357,8 +1424,13 @@ class IndianReleaseTrackerService:
             titles = [t for t in titles if channel_filter_match(t, channel_query)]
             self.notes.append(f"YouTube channel filter “{channel_query}” kept {len(titles)} of {before} titles "
                               "(only titles whose official channels were looked up can match).")
-        if check_cbfc:
+        if check_cbfc or "cbfc" in sources:
             self._cbfc(titles, today, progress)
+        if sources and not only_list:
+            before = len(titles)
+            titles = [t for t in titles if source_filter_match(t, sources)]
+            self.notes.append("Source filter (" + ", ".join(SOURCE_OPTIONS[k] for k in sources)
+                              + f") kept {len(titles)} of {before} titles.")
 
         progress(97, "Building result tables")
         rows = [t.row() for t in titles]
@@ -1596,6 +1668,7 @@ class IndianReleaseTrackerService:
                     t = self._imdb_title(edge["node"]["title"], category, wanted, today)
                     if t:
                         t.add_url(rule_url)
+                        t.imdb_window = True
                         out.append(t)
                 pages += 1
                 info = data.get("pageInfo") or {}
@@ -1640,7 +1713,7 @@ class IndianReleaseTrackerService:
             produced_by=", ".join(names("producers", ("name", "nameText"))), studio=", ".join(prod),
             network=", ".join(dict.fromkeys(dist[:3])),
             release_date=release, sort_date=d.isoformat() if d else None,
-            status=status_for(d.isoformat() if d else None, today, "Tentative"),
+            status=imdb_status(d, release, today),
             duration=f"{runtime} min" if runtime else "",
             certificate_type=((t.get("certificate") or {}).get("rating") or ""),
             type_platform=platform, validated="IMDb",

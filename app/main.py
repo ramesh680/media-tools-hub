@@ -31,7 +31,7 @@ from app.services.movie_trailer_feed import MovieTrailerFeedService
 from app.services.youtube_release_verifier import YouTubeReleaseVerifierService
 from app.services.indian_release_tracker import (
     IMDB_RULE_TITLE_TYPES, IMDB_SEARCH_URL_TEMPLATE, INDIAN_LANGUAGES, LANGUAGE_STATES, MAJOR_LANGUAGES,
-    REGIONAL_LANGUAGES, IndianReleaseTrackerService, apply_release_type, resolve_window, window_for_year)
+    REGIONAL_LANGUAGES, SOURCE_OPTIONS, IndianReleaseTrackerService, apply_release_type, resolve_window, window_for_year)
 
 
 settings = get_settings()
@@ -160,6 +160,7 @@ def indian_release_tracker(request: Request) -> HTMLResponse:
             "major_languages": MAJOR_LANGUAGES,
             "regional_languages": REGIONAL_LANGUAGES,
             "language_states": LANGUAGE_STATES,
+            "source_options": SOURCE_OPTIONS,
             "imdb_title_types": IMDB_RULE_TITLE_TYPES,
             "imdb_rule_template": IMDB_SEARCH_URL_TEMPLATE.replace("{TITLE_TYPES}", IMDB_RULE_TITLE_TYPES),
             "today_iso": today.isoformat(),
@@ -237,6 +238,7 @@ async def start_indian_release_tracker(request: Request, bulk_file: UploadFile |
             cast=str(form.get("cast") or ""),
             producer=str(form.get("producer") or ""),
             channel_query=str(form.get("youtube_channel") or ""),
+            sources=[str(v) for v in form.getlist("sources") if str(v) != "all"],
         ),
     )
     return _progress_response(request, job.to_dict())
