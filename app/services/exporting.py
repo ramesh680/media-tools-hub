@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from io import BytesIO, StringIO
 from pathlib import Path
-from typing import Any
+from dataclasses import replace
+from typing import Any, Callable
 import csv
 import json
 import os
@@ -10,6 +11,7 @@ import uuid
 
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -18,9 +20,14 @@ from app.services.cache import TTLCache
 
 
 class ExportService:
-    def __init__(self, ttl_seconds: int, google_credentials: str = "") -> None:
-        self.cache: TTLCache[ExportPayload] = TTLCache(ttl_seconds)
+    def __init__(self, ttl_seconds: int, google_credentials: str = "", max_entries: int = 0,
+                 run_loader: Callable[[int], dict[str, Any] | None] | None = None) -> None:
+        # Bounded, and runs saved in SQLite history are registered WITHOUT their rows: run_loader reads them
+        # back only when a file is downloaded, so export links don't pin whole runs in the 512 MB instance.
+        self.cache: TTLCache[ExportPayload] = TTLCache(ttl_seconds, max_entries=max_entries)
         self.google_credentials = google_credentials
+        self.run_loader = run_loader
+        self._run_exports: TTLCache[dict[str, str]] = TTLCache(ttl_seconds, max_entries=max_entries)
 
     def register(self, payload: ExportPayload) -> str:
         export_id = uuid.uuid4().hex
@@ -28,6 +35,34 @@ class ExportService:
         return export_id
 
     def register_snapshot_exports(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        # Opening the same run again (progress re-poll, Recent runs) reuses its live export links instead of
+        # holding another full copy of every row in memory.
+        run_id = snapshot.get("run_id")
+        known = self._run_exports.get(str(run_id)) if run_id is not None else None
+        if known and all(eid in self.cache for eid in known.values()) \
+                and all(section.get("key") in known for section in snapshot.get("sections", [])):
+            snapshot = self._tag_ingest(snapshot)
+            for section in snapshot.get("sections", []):
+                section["export_id"] = known[section["key"]]
+            return snapshot
+        snapshot = self._register_sections(snapshot)
+        if run_id is not None:
+            self._run_exports.set(str(run_id), {s["key"]: s["export_id"] for s in snapshot.get("sections", [])
+                                                if s.get("key")})
+        return snapshot
+
+    def _tag_ingest(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        try:
+            from app.services.ingest_export import ingest_category_for_tracker
+            snapshot["ingest_category"] = ingest_category_for_tracker(snapshot.get("tracker_type", ""))
+            for section in snapshot.get("sections", []):
+                if section.get("tracker_type"):
+                    section["ingest_category"] = ingest_category_for_tracker(section["tracker_type"])
+        except Exception:  # never let this break an export
+            snapshot.setdefault("ingest_category", "")
+        return snapshot
+
+    def _register_sections(self, snapshot: dict[str, Any]) -> dict[str, Any]:
         # Tag the run with its ingest title category (blank when the tool's rows
         # don't map to one), so the result panel can offer the second download
         # option: the same data as an ingest template.
@@ -48,20 +83,36 @@ class ExportService:
                     section["ingest_category"] = ingest_category_for_tracker(section_tracker)
                 except Exception:
                     section["ingest_category"] = ""
+            lazy = self.run_loader is not None and snapshot.get("run_id") is not None
             payload = ExportPayload(
                 title=section["title"],
                 columns=section["columns"],
-                rows=section["rows"],
+                rows=[] if lazy else section["rows"],
                 tracker_type=section_tracker,
                 section_key=section["key"],
                 supports_google=bool(section.get("supports_google")),
+                run_id=snapshot["run_id"] if lazy else None,
             )
             section["export_id"] = self.register(payload)
         return snapshot
 
+    def _materialize(self, payload: ExportPayload) -> ExportPayload | None:
+        """A history-backed payload gets its rows from SQLite for this one download."""
+        if payload.run_id is None or self.run_loader is None:
+            return payload
+        snapshot = self.run_loader(payload.run_id)
+        if not snapshot:
+            return None
+        section = next((s for s in snapshot.get("sections", []) if s.get("key") == payload.section_key), None)
+        if section is None:
+            return None
+        return replace(payload, rows=section.get("rows") or [], columns=section.get("columns") or payload.columns)
+
     def render_export(self, export_id: str, fmt: str) -> Response:
         payload = self.cache.get(export_id)
         fmt = fmt.lower()
+        if payload is not None:
+            payload = self._materialize(payload)
         if payload is None:
             return HTMLResponse(
                 "<main class='export-error'><h1>Export expired.</h1>"
@@ -125,25 +176,30 @@ class ExportService:
         return StreamingResponse(iter([content]), media_type="text/csv; charset=utf-8", headers=headers)
 
     def _xlsx_response(self, payload: ExportPayload) -> StreamingResponse:
-        workbook = Workbook()
-        worksheet = workbook.active
-        worksheet.title = "Export"
-        worksheet.append(payload.columns)
+        # write_only streams rows to the file instead of building a Cell object per value: a 12k-row
+        # tracker export used ~100 MB extra the old way, which helped push the 512 MB instance over.
+        widths = [len(column) for column in payload.columns]
+        for row in payload.rows:
+            for index, column in enumerate(payload.columns):
+                value = row.get(column, "")
+                if value:
+                    widths[index] = max(widths[index], len(str(value)))
 
-        header_fill = PatternFill("solid", fgColor="EAF0F6")
-        for cell in worksheet[1]:
-            cell.font = Font(bold=True)
-            cell.fill = header_fill
+        workbook = Workbook(write_only=True)
+        worksheet = workbook.create_sheet("Export")
+        worksheet.freeze_panes = "A2"
+        for index, width in enumerate(widths, start=1):
+            worksheet.column_dimensions[get_column_letter(index)].width = min(width + 2, 60)
 
+        header_font, header_fill = Font(bold=True), PatternFill("solid", fgColor="EAF0F6")
+        header = []
+        for column in payload.columns:
+            cell = WriteOnlyCell(worksheet, value=column)
+            cell.font, cell.fill = header_font, header_fill
+            header.append(cell)
+        worksheet.append(header)
         for row in payload.rows:
             worksheet.append([row.get(column, "") for column in payload.columns])
-
-        worksheet.freeze_panes = "A2"
-        for index, column in enumerate(payload.columns, start=1):
-            max_width = len(column)
-            for cell in worksheet[get_column_letter(index)]:
-                max_width = max(max_width, len(str(cell.value or "")))
-            worksheet.column_dimensions[get_column_letter(index)].width = min(max_width + 2, 60)
 
         stream = BytesIO()
         workbook.save(stream)

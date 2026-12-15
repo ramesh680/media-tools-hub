@@ -16,15 +16,23 @@ class CacheEntry(Generic[T]):
 
 
 class TTLCache(Generic[T]):
-    def __init__(self, ttl_seconds: int) -> None:
+    def __init__(self, ttl_seconds: int, max_entries: int = 0) -> None:
         self.ttl = timedelta(seconds=ttl_seconds)
+        self.max_entries = max_entries          # 0 = unbounded; else the oldest entries are dropped first
         self._values: dict[str, CacheEntry[T]] = {}
         self._lock = RLock()
 
     def set(self, key: str, value: T) -> None:
         with self._lock:
             self._cleanup_locked()
+            self._values.pop(key, None)           # re-insert so dict order = least recently set first
             self._values[key] = CacheEntry(value=value, expires_at=self._expiry())
+            if self.max_entries:
+                while len(self._values) > self.max_entries:
+                    self._values.pop(next(iter(self._values)))
+
+    def __contains__(self, key: str) -> bool:
+        return self.get(key) is not None
 
     def get(self, key: str) -> T | None:
         with self._lock:

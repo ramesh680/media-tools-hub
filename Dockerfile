@@ -11,8 +11,11 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Free-tier default: the data-heavy IMDb tools are disabled.
+# MALLOC_ARENA_MAX=2: glibc otherwise gives each worker thread its own memory arena, which keeps
+# freed memory reserved and grows RSS run after run on the 512 MB free instance.
 ENV IMDB_ENABLED=false \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2
 
 # The host platform provides $PORT; default to 8000 for local runs.
 ENV PORT=8000

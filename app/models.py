@@ -230,6 +230,7 @@ class ExportPayload:
     tracker_type: str
     section_key: str
     supports_google: bool = False
+    run_id: int | None = None          # set = rows are loaded from SQLite history when the file is downloaded
 
 
 @dataclass
@@ -240,6 +241,7 @@ class Job:
     progress_percent: int = 0
     message: str = "Queued"
     result: dict[str, Any] | None = None
+    run_id: int | None = None          # completed runs: the result lives in SQLite history, not in memory
     error_message: str | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
@@ -252,6 +254,7 @@ class Job:
             "progress_percent": self.progress_percent,
             "message": self.message,
             "result": self.result,
+            "run_id": self.run_id,
             "error_message": self.error_message,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),

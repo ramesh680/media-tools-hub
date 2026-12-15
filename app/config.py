@@ -29,6 +29,8 @@ class Settings:
     database_path = Path(os.getenv("TRACKER_DATABASE_PATH", BASE_DIR / "data" / "tracker.sqlite3"))
     export_ttl_seconds = int(os.getenv("TRACKER_EXPORT_TTL_SECONDS", "21600"))
     job_ttl_seconds = int(os.getenv("TRACKER_JOB_TTL_SECONDS", "7200"))
+    # Export payloads held in memory at once (about 3 per run); older links say "reopen from Recent runs".
+    export_cache_max = int(os.getenv("TRACKER_EXPORT_CACHE_MAX", "24"))
     imdb_cache_dir = Path(os.getenv("IMDB_CACHE_DIR", BASE_DIR / "data" / "imdb"))
     imdb_dataset_max_age_days = int(os.getenv("IMDB_DATASET_MAX_AGE_DAYS", "7"))
     request_timeout_seconds = float(os.getenv("TRACKER_REQUEST_TIMEOUT_SECONDS", "25"))

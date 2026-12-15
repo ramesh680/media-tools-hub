@@ -23,7 +23,7 @@ from app.services.history import HistoryRepository
 from app.services.http_client import HttpClient
 from app.services.imdb import IMDbEnrichmentService
 from app.services.imdb_verifier import IMDbBulkVerifierService
-from app.services.jobs import JobManager
+from app.services.jobs import JobManager, release_memory
 from app.services.metacritic import MetacriticParser, metacritic_url_for_row
 from app.services.validator_history import ValidatorHistoryRepository
 from app.services.validator_jobs import ValidatorJobManager
@@ -67,7 +67,9 @@ excel_validator_service = ExcelValidatorService(
     settings.tmdb_read_access_token,
     settings.youtube_api_key,
 )
-export_service = ExportService(settings.export_ttl_seconds, settings.google_service_account_json)
+export_service = ExportService(settings.export_ttl_seconds, settings.google_service_account_json,
+                               max_entries=settings.export_cache_max,
+                               run_loader=lambda run_id: _load_run_for_export(run_id))
 job_manager = JobManager(settings.job_ttl_seconds, history_repository)
 validator_job_manager = ValidatorJobManager(settings.job_ttl_seconds)
 validator_artifacts = TTLCache(settings.export_ttl_seconds)
@@ -240,6 +242,7 @@ async def start_indian_release_tracker(request: Request, bulk_file: UploadFile |
             channel_query=str(form.get("youtube_channel") or ""),
             sources=[str(v) for v in form.getlist("sources") if str(v) != "all"],
         ),
+        heavy=True,
     )
     return _progress_response(request, job.to_dict())
 
@@ -262,6 +265,7 @@ async def validate_indian_release_titles(request: Request, validate_file: Upload
             settings.tmdb_read_access_token, settings.omdb_api_key, imdb_service).validate_titles(
             file_content=file_content, filename=filename, bulk_text=bulk_text,
             api_key_override=str(form.get("youtube_api_key") or ""), progress=progress),
+        heavy=True,
     )
     return _progress_response(request, job.to_dict())
 
@@ -718,9 +722,13 @@ def progress(request: Request, job_id: str) -> HTMLResponse:
         )
 
     job_dict = job.to_dict()
-    if job.status == "completed" and job.result:
-        snapshot = export_service.register_snapshot_exports(_ensure_metacritic_links(deepcopy(job.result)))
-        return _result_response(request, snapshot, oob_history=True)
+    if job.status == "completed" and (job.run_id or job.result):
+        # The finished result is kept in SQLite (not in memory); load a fresh copy - no deepcopy needed.
+        snapshot = history_repository.get_run(job.run_id) if job.run_id else deepcopy(job.result)
+        if snapshot is None:
+            return _error_response(request, "Run not found", "That run is no longer available in SQLite.")
+        snapshot = export_service.register_snapshot_exports(_ensure_metacritic_links(snapshot))
+        return _result_response(request, snapshot, oob_history=True, release=True)
     if job.status == "failed":
         return _error_response(
             request,
@@ -739,13 +747,15 @@ def history(request: Request, run_id: int) -> HTMLResponse:
             "Run not found",
             "That historical run is no longer available in SQLite.",
         )
-    snapshot = export_service.register_snapshot_exports(_ensure_metacritic_links(deepcopy(snapshot)))
-    return _result_response(request, snapshot, oob_history=False)
+    snapshot = export_service.register_snapshot_exports(_ensure_metacritic_links(snapshot))
+    return _result_response(request, snapshot, oob_history=False, release=True)
 
 
 @app.get("/export/{export_id}/{fmt}")
 def export(export_id: str, fmt: str) -> Response:
-    return export_service.render_export(export_id, fmt)
+    response = export_service.render_export(export_id, fmt)
+    release_memory()
+    return response
 
 
 def _progress_response(request: Request, job: dict) -> HTMLResponse:
@@ -886,8 +896,8 @@ def _default_validator_rules_json() -> str:
     )
 
 
-def _result_response(request: Request, snapshot: dict, oob_history: bool) -> HTMLResponse:
-    return templates.TemplateResponse(
+def _result_response(request: Request, snapshot: dict, oob_history: bool, release: bool = False) -> HTMLResponse:
+    response = templates.TemplateResponse(
         request,
         "partials/result_response.html",
         {
@@ -896,6 +906,15 @@ def _result_response(request: Request, snapshot: dict, oob_history: bool) -> HTM
             "oob_history": oob_history,
         },
     )
+    if release:                 # the page only shows 200 rows; drop the full run loaded from SQLite right away
+        snapshot.clear()
+        release_memory()
+    return response
+
+
+def _load_run_for_export(run_id: int) -> dict | None:
+    snapshot = history_repository.get_run(run_id)
+    return _ensure_metacritic_links(snapshot) if snapshot else None
 
 
 def _ensure_metacritic_links(snapshot: dict) -> dict:
